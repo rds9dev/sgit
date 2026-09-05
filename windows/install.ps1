@@ -1,6 +1,6 @@
 # Safe Git Push - Windows インストーラー / Windows Installer
 # 使い方 / Usage:
-#   irm https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/windows/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/rds9dev/safe-git-push/main/windows/install.ps1 | iex
 #
 # やること / What it does:
 #   1. ~/git-push-tool/safe_git_push.py をダウンロード
@@ -9,7 +9,7 @@
 
 $ErrorActionPreference = "Stop"
 
-$REPO_RAW = "https://raw.githubusercontent.com/ASDF3001/safe-git-push/main"
+$REPO_RAW = "https://raw.githubusercontent.com/rds9dev/safe-git-push/main"
 $InstallDir = Join-Path $HOME "git-push-tool"
 $ScriptPath = Join-Path $InstallDir "safe_git_push.py"
 $FuncLine = 'function gitpush { python "$HOME/git-push-tool/safe_git_push.py" }'
@@ -41,7 +41,7 @@ if ($profileContent -match "git-push-tool/safe_git_push.py") {
 }
 else {
     Add-Content -Path $PROFILE -Value ""
-    Add-Content -Path $PROFILE -Value "# Safe Git Push - https://github.com/ASDF3001/safe-git-push"
+    Add-Content -Path $PROFILE -Value "# Safe Git Push - https://github.com/rds9dev/safe-git-push"
     Add-Content -Path $PROFILE -Value $FuncLine
     Write-Host "関数 gitpush を $PROFILE に追加しました" -ForegroundColor Green
 }

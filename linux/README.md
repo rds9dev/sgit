@@ -7,7 +7,7 @@
 ワンライナー（推奨）:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/linux/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/rds9dev/safe-git-push/main/linux/install.sh | bash
 ```
 
 実行後、以下で有効化:
@@ -20,7 +20,7 @@ source ~/.zshrc    # zsh の場合（bash なら ~/.bashrc）
 手動:
 
 ```sh
-git clone https://github.com/ASDF3001/safe-git-push.git
+git clone https://github.com/rds9dev/safe-git-push.git
 mkdir -p ~/git-push-tool
 cp safe-git-push/linux/safe_git_push.py ~/git-push-tool/
 echo "alias gitpush='python3 \$HOME/git-push-tool/safe_git_push.py'" >> ~/.zshrc
@@ -30,7 +30,7 @@ source ~/.zshrc
 アンインストール:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/linux/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/rds9dev/safe-git-push/main/linux/uninstall.sh | bash
 ```
 
 ## 使い方

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Safe Git Push - Uninstaller (Linux / macOS)
 # 使い方 / Usage:
-#   bash <(curl -fsSL https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/linux/uninstall.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/rds9dev/safe-git-push/main/linux/uninstall.sh)
 #   または / Or:  bash uninstall.sh
 
 set -euo pipefail

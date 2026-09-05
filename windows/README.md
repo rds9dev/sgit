@@ -11,7 +11,7 @@ Python のインストールは不要です。
 
 ```powershell
 # 例: ダウンロードして実行
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/windows/gitpush.exe -OutFile gitpush.exe
+Invoke-WebRequest -Uri https://raw.githubusercontent.com/rds9dev/safe-git-push/main/windows/gitpush.exe -OutFile gitpush.exe
 .\gitpush.exe
 ```
 
@@ -21,7 +21,7 @@ Windows での動作確認は行っていないため、不具合があれば Is
 ### B. PowerShell でワンライナー（Python 版）
 
 ```powershell
-irm https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/windows/install.ps1 | iex
+irm https://raw.githubusercontent.com/rds9dev/safe-git-push/main/windows/install.ps1 | iex
 ```
 
 実行後、新しい PowerShell ウィンドウを開くか以下を実行:
@@ -33,7 +33,7 @@ irm https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/windows/instal
 ### C. 手動（Python 版）
 
 ```powershell
-git clone https://github.com/ASDF3001/safe-git-push.git
+git clone https://github.com/rds9dev/safe-git-push.git
 New-Item -ItemType Directory -Force -Path ~/git-push-tool
 Copy-Item safe-git-push/windows/safe_git_push.py ~/git-push-tool/
 # PowerShell プロファイル ($PROFILE) に以下を追加:
@@ -43,7 +43,7 @@ function gitpush { python "$HOME/git-push-tool/safe_git_push.py" }
 アンインストール:
 
 ```powershell
-irm https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/windows/uninstall.ps1 | iex
+irm https://raw.githubusercontent.com/rds9dev/safe-git-push/main/windows/uninstall.ps1 | iex
 ```
 
 ## 使い方

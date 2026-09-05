@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Safe Git Push - インストーラー / Installer
 # 使い方 / Usage:
-#   curl -fsSL https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/linux/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/rds9dev/safe-git-push/main/linux/install.sh | bash
 #
 # やること / What it does:
 #   1. ~/git-push-tool/safe_git_push.py をダウンロード
@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-REPO_RAW="https://raw.githubusercontent.com/ASDF3001/safe-git-push/main"
+REPO_RAW="https://raw.githubusercontent.com/rds9dev/safe-git-push/main"
 INSTALL_DIR="$HOME/git-push-tool"
 SCRIPT_PATH="$INSTALL_DIR/safe_git_push.py"
 ALIAS_LINE="alias gitpush='python3 \$HOME/git-push-tool/safe_git_push.py'"
@@ -56,7 +56,7 @@ else
   {
     echo ""
     echo "# Safe Git Push - 機密を守りながら安全にプッシュ"
-    echo "# 詳細: https://github.com/ASDF3001/safe-git-push"
+    echo "# 詳細: https://github.com/rds9dev/safe-git-push"
     echo "$ALIAS_LINE"
   } >> "$RC_FILE"
   echo -e "${C_GREEN}エイリアスを $RC_FILE に追加しました${C_RST}"

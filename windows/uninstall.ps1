@@ -1,6 +1,6 @@
 # Safe Git Push - Uninstaller (Windows / PowerShell)
 # 使い方 / Usage:
-#   irm https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/windows/uninstall.ps1 | iex
+#   irm https://raw.githubusercontent.com/rds9dev/safe-git-push/main/windows/uninstall.ps1 | iex
 #   または / Or:  powershell -ExecutionPolicy Bypass -File uninstall.ps1
 
 $ErrorActionPreference = "SilentlyContinue"

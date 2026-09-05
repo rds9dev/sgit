@@ -7,7 +7,7 @@ The Linux / macOS version of the CLI tool to push to GitHub / GitLab safely.
 One-liner (recommended):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/linux/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/rds9dev/safe-git-push/main/linux/install.sh | bash
 ```
 
 Then activate:
@@ -20,7 +20,7 @@ source ~/.zshrc    # for zsh (use ~/.bashrc for bash)
 Manual:
 
 ```sh
-git clone https://github.com/ASDF3001/safe-git-push.git
+git clone https://github.com/rds9dev/safe-git-push.git
 mkdir -p ~/git-push-tool
 cp safe-git-push/linux/safe_git_push.py ~/git-push-tool/
 echo "alias gitpush='python3 \$HOME/git-push-tool/safe_git_push.py'" >> ~/.zshrc
@@ -30,7 +30,7 @@ source ~/.zshrc
 Uninstall:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ASDF3001/safe-git-push/main/linux/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/rds9dev/safe-git-push/main/linux/uninstall.sh | bash
 ```
 
 ## Usage
