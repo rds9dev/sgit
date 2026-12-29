@@ -403,7 +403,13 @@ fn charge_budget(budget: &std::sync::atomic::AtomicUsize, n: usize) -> bool {
 /// checked: on overflow the child is killed and the scan
 /// fails closed. Bytes are charged to the budget before
 /// being retained, so parallel scans together retain at
-/// most the total budget (plus one read chunk each).
+/// most the total budget of diff bytes, plus one read
+/// chunk and the capped stderr head (64KiB) each. The
+/// buffer is grown with reserve_exact so Vec doubling
+/// cannot transiently hold ~2x, and conversion to String
+/// reuses the same allocation (see diff_bytes_to_string);
+/// only invalid UTF-8 falls back to a lossy copy, bounded
+/// by the retained size.
 fn capped_diff(
     args: &[&str],
     budget: &std::sync::atomic::AtomicUsize,
@@ -457,6 +463,10 @@ fn capped_diff(
                     failure = Some(TOO_LARGE.to_string());
                     break;
                 }
+                // Grow exactly, not by doubling: capacity
+                // stays at the charged length instead of
+                // transiently reaching ~2x it.
+                bytes.reserve_exact(n);
                 bytes.extend_from_slice(&chunk[..n]);
             }
             Err(e) => {
@@ -480,14 +490,24 @@ fn capped_diff(
             String::from_utf8_lossy(&stderr).trim(),
         ));
     }
-    // UTF-16 file content arrives as ASCII bytes interleaved with
-    // NULs. Removing the NULs restores the ASCII text (secret
-    // shapes are ASCII) so it can be scanned like any other line.
+    Ok(diff_bytes_to_string(bytes))
+}
+
+/// Convert retained diff bytes without a second full copy:
+/// NULs are removed in place and valid UTF-8 reuses the
+/// allocation. UTF-16 file content arrives as ASCII bytes
+/// interleaved with NULs; removing the NULs restores the
+/// ASCII text (secret shapes are ASCII) so it can be
+/// scanned like any other line. Only invalid UTF-8 takes
+/// the lossy path, which allocates a replacement copy
+/// bounded by the retained size.
+fn diff_bytes_to_string(mut bytes: Vec<u8>) -> String {
     if bytes.contains(&0) {
-        let stripped: Vec<u8> = bytes.iter().copied().filter(|b| *b != 0).collect();
-        Ok(String::from_utf8_lossy(&stripped).to_string())
-    } else {
-        Ok(String::from_utf8_lossy(&bytes).to_string())
+        bytes.retain(|b| *b != 0);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(&e.into_bytes()).into_owned(),
     }
 }
 
@@ -501,7 +521,7 @@ const DIFF_FLAGS: &[&str] = &[
 ];
 
 pub fn staged_diff() -> Result<String, String> {
-    let budget = std::sync::atomic::AtomicUsize::new(MAX_TOTAL_DIFF_BYTES);
+    let budget = diff_budget();
     let mut args = vec!["diff", "--cached"];
     args.extend(DIFF_FLAGS);
     capped_diff(&args, &budget)
@@ -681,7 +701,19 @@ pub fn ahead_behind_for(branch: &str) -> Result<(usize, usize), String> {
 
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-fn scan_commits(commits: &[String], head: &str) -> Result<Vec<Finding>, String> {
+/// One total diff budget for a whole scan command. Callers
+/// that scan in several parts (the two sides of A...B) pass
+/// the same budget to every part, so the 32MB total is per
+/// command, not per part.
+fn diff_budget() -> std::sync::atomic::AtomicUsize {
+    std::sync::atomic::AtomicUsize::new(MAX_TOTAL_DIFF_BYTES)
+}
+
+fn scan_commits(
+    commits: &[String],
+    head: &str,
+    budget: &std::sync::atomic::AtomicUsize,
+) -> Result<Vec<Finding>, String> {
     if commits.len() > 1000 {
         return Err(TOO_LARGE.to_string());
     }
@@ -740,12 +772,11 @@ fn scan_commits(commits: &[String], head: &str) -> Result<Vec<Finding>, String> 
         return Err("could not read commit metadata".to_string());
     }
 
-    let budget = std::sync::atomic::AtomicUsize::new(MAX_TOTAL_DIFF_BYTES);
     let scan_one = |commit: &String| -> Result<Vec<Finding>, String> {
         let parent = &parents[commit];
         let mut args = vec!["diff", parent.as_str(), commit.as_str()];
         args.extend(DIFF_FLAGS);
-        let diff = capped_diff(&args, &budget)?;
+        let diff = capped_diff(&args, budget)?;
         let mut findings = scan::scan_diff(&diff);
         let names = nul_list(&[
             "diff",
@@ -818,7 +849,7 @@ fn scan_commits(commits: &[String], head: &str) -> Result<Vec<Finding>, String> 
 /// lines, added file names and commit messages, plus the branch
 pub fn scan_unpushed() -> Result<(Vec<Finding>, PushPlan), String> {
     let plan = push_plan()?;
-    let mut findings = scan_commits(&plan.commits, &plan.head)?;
+    let mut findings = scan_commits(&plan.commits, &plan.head, &diff_budget())?;
     // If HEAD or the branch moved while scanning, the scanned set
     // may no longer be what the user expects to push. Stop and
     // let them retry instead of pushing a stale snapshot.
@@ -933,12 +964,16 @@ pub fn scan_range(spec: &str) -> Result<Vec<Finding>, String> {
         if only_a.len() + only_b.len() > 1000 {
             return Err(TOO_LARGE.to_string());
         }
+        // One budget across both sides: scanning each side
+        // with a fresh 32MB would accept 64MB in total for
+        // a single command.
+        let budget = diff_budget();
         let mut findings = Vec::new();
         if !only_a.is_empty() {
-            findings.extend(scan_commits(&only_a, &tip_a)?);
+            findings.extend(scan_commits(&only_a, &tip_a, &budget)?);
         }
         if !only_b.is_empty() {
-            findings.extend(scan_commits(&only_b, &tip_b)?);
+            findings.extend(scan_commits(&only_b, &tip_b, &budget)?);
         }
         return Ok(scan::dedupe(findings));
     }
@@ -962,7 +997,7 @@ pub fn scan_range(spec: &str) -> Result<Vec<Finding>, String> {
     if commits.is_empty() {
         return Ok(Vec::new());
     }
-    scan_commits(&commits, &tip)
+    scan_commits(&commits, &tip, &diff_budget())
 }
 
 pub fn scan_history() -> Result<Vec<Finding>, String> {
@@ -970,7 +1005,7 @@ pub fn scan_history() -> Result<Vec<Finding>, String> {
         return Ok(Vec::new());
     };
     let commits = rev_list(&["rev-list", &head, "--"])?;
-    scan_commits(&commits, &head)
+    scan_commits(&commits, &head, &diff_budget())
 }
 
 #[cfg(test)]
@@ -1005,6 +1040,30 @@ mod tests {
         assert!(!text.is_empty());
         let tiny = std::sync::atomic::AtomicUsize::new(4);
         assert_eq!(capped_diff(&["help", "-a"], &tiny).unwrap_err(), TOO_LARGE);
+
+        // A...B scans both sides against one shared budget:
+        // the second side must not get a fresh allowance.
+        let first = capped_diff(&["help", "-a"], &big).unwrap();
+        let remaining = big.load(std::sync::atomic::Ordering::SeqCst);
+        // Charged raw bytes are at least the retained text
+        // (NUL stripping can only shrink it).
+        assert!(remaining <= MAX_TOTAL_DIFF_BYTES - first.len());
+        let second = capped_diff(&["help", "-a"], &big).unwrap();
+        assert!(!second.is_empty());
+        assert!(big.load(std::sync::atomic::Ordering::SeqCst) < remaining);
+    }
+
+    #[test]
+    fn diff_bytes_conversion() {
+        // Valid UTF-8 passes through; UTF-16LE-style NULs are
+        // stripped; invalid UTF-8 becomes replacement chars.
+        assert_eq!(diff_bytes_to_string(b"plain\n".to_vec()), "plain\n");
+        assert_eq!(
+            diff_bytes_to_string(vec![b'p', 0, b'w', 0, b'\n', 0]),
+            "pw\n"
+        );
+        assert_eq!(diff_bytes_to_string(vec![0xff, b'a']), "\u{fffd}a");
+        assert_eq!(diff_bytes_to_string(Vec::new()), "");
     }
 
     #[test]
