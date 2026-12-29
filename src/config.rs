@@ -1,14 +1,21 @@
 use crate::text::Lang;
+use std::io::Write;
 use std::path::PathBuf;
 
-pub fn config_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("sgit").join("config.toml");
-        }
+fn absolute_env(name: &str) -> Option<PathBuf> {
+    let value = std::env::var(name).ok()?;
+    let path = PathBuf::from(&value);
+    if value.is_empty() || !path.is_absolute() {
+        return None;
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".config").join("sgit").join("config.toml")
+    Some(path)
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    if let Some(xdg) = absolute_env("XDG_CONFIG_HOME") {
+        return Some(xdg.join("sgit").join("config.toml"));
+    }
+    absolute_env("HOME").map(|home| home.join(".config").join("sgit").join("config.toml"))
 }
 
 pub fn parse_lang(content: &str) -> Option<Lang> {
@@ -34,9 +41,11 @@ pub fn load_lang() -> Lang {
             return lang;
         }
     }
-    if let Ok(content) = std::fs::read_to_string(config_path()) {
-        if let Some(lang) = parse_lang(&content) {
-            return lang;
+    if let Some(path) = config_path() {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if let Some(lang) = parse_lang(&content) {
+                return lang;
+            }
         }
     }
     match std::env::var("LANG") {
@@ -46,13 +55,85 @@ pub fn load_lang() -> Lang {
     }
 }
 
-pub fn save_lang(lang: Lang) -> Result<PathBuf, String> {
-    let path = config_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+/// Replace the lang line, keeping every other line as it was.
+pub fn merge_lang(content: &str, lang: Lang) -> String {
+    let new_line = format!("lang = \"{}\"", lang.code());
+    let mut out: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        let is_lang = !trimmed.starts_with('#')
+            && trimmed
+                .strip_prefix("lang")
+                .map(|rest| rest.trim_start().starts_with('='))
+                .unwrap_or(false);
+        if is_lang && !replaced {
+            out.push(new_line.clone());
+            replaced = true;
+        } else {
+            out.push(line.to_string());
+        }
     }
-    let body = format!("# sgit config\nlang = \"{}\"\n", lang.code());
-    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    if !replaced {
+        if out.is_empty() {
+            out.push("# sgit config".to_string());
+        }
+        out.push(new_line);
+    }
+    let mut body = out.join("\n");
+    body.push('\n');
+    body
+}
+
+pub fn save_lang(lang: Lang) -> Result<PathBuf, String> {
+    let path = config_path()
+        .ok_or_else(|| "HOME / XDG_CONFIG_HOME is not an absolute path".to_string())?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| "invalid config path".to_string())?
+        .to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write through symlink: {}",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!("not a regular file: {}", path.display()));
+        }
+    }
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let body = merge_lang(&existing, lang);
+
+    let tmp = dir.join(format!(".config.toml.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
+    let write_result = file
+        .write_all(body.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(path)
 }
 
@@ -63,7 +144,19 @@ mod tests {
     #[test]
     fn parses_lang() {
         assert_eq!(parse_lang("lang = \"en\"\n"), Some(Lang::En));
-        assert_eq!(parse_lang("# lang = \"en\"\nlang = \"ja\"\n"), Some(Lang::Ja));
+        assert_eq!(
+            parse_lang("# lang = \"en\"\nlang = \"ja\"\n"),
+            Some(Lang::Ja)
+        );
         assert_eq!(parse_lang(""), None);
+    }
+
+    #[test]
+    fn merge_keeps_other_lines() {
+        let merged = merge_lang("# mine\nlang = \"ja\"\nother = 1\n", Lang::En);
+        assert_eq!(merged, "# mine\nlang = \"en\"\nother = 1\n");
+        let merged = merge_lang("other = 1\n", Lang::Ja);
+        assert_eq!(merged, "other = 1\nlang = \"ja\"\n");
+        assert_eq!(merge_lang("", Lang::En), "# sgit config\nlang = \"en\"\n");
     }
 }

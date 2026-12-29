@@ -36,12 +36,12 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "A commit message is required. Add -m \"message\".",
         ),
         "secret_blocked" => (
-            "秘密情報っぽいものが見つかったので止めました。コミットもpushもしていません。",
-            "Stopped: something that looks like a secret was found. Nothing was committed or pushed.",
+            "秘密情報っぽいものが見つかったので止めました。",
+            "Stopped: something that looks like a secret was found.",
         ),
         "secret_hint" => (
-            "そのファイルを .gitignore に入れて `git restore --staged <file>` で外すか、本当に安全なら --allow-secrets を付けてください。",
-            "Add the file to .gitignore and unstage it with `git restore --staged <file>`, or pass --allow-secrets if it is really safe.",
+            "そのファイルを .gitignore に入れて `sgit unstage <file>` で外すか、本当に安全なら --allow-secrets を付けてください。すでにコミット済みの場合は履歴から消す必要があります。",
+            "Add the file to .gitignore and unstage it with `sgit unstage <file>`, or pass --allow-secrets if it is really safe. If it is already committed, it must be removed from history.",
         ),
         "secret_file" => ("機密ファイル", "secret file"),
         "secret_value" => ("秘密情報っぽい値", "possible secret value"),
@@ -59,8 +59,12 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         "pushed" => ("pushしました。", "Pushed."),
         "pulled" => ("pullしました。", "Pulled."),
         "no_remote" => (
-            "リモート（origin）がありません。コミットだけしました。`sgit init` でGitHubにリポジトリを作れます。",
-            "No remote (origin). Committed only. Use `sgit init` to create a GitHub repo.",
+            "リモート（origin）がありません。pushできません。`sgit init` でGitHubにリポジトリを作れます。",
+            "No remote (origin), so nothing was pushed. Use `sgit init` to create a GitHub repo.",
+        ),
+        "no_remote_committed" => (
+            "コミットはしましたが、リモート（origin）がないのでpushしていません。`sgit init --push` でGitHubにリポジトリを作ってpushできます。",
+            "Committed, but not pushed: there is no remote (origin). Use `sgit init --push` to create a GitHub repo and push.",
         ),
         "go_confirm_add" => (
             "上の変更を全部追加して進めますか？ [Y/n] ",
@@ -95,6 +99,45 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         "visibility_public" => ("公開（public）", "public"),
         "current_branch" => ("現在のブランチ", "Current branch"),
         "switched" => ("ブランチを作って切り替えました", "Created and switched to branch"),
+        "switched_existing" => ("ブランチを切り替えました", "Switched to branch"),
+        "unstaged_files" => ("ステージから外しました。", "Unstaged."),
+        "detached_head" => (
+            "detached HEAD状態です（ブランチにいません）。`sgit branch <name>` でブランチを作ってからpushしてください。",
+            "Detached HEAD: you are not on a branch. Create one with `sgit branch <name>` before pushing.",
+        ),
+        "invalid_branch" => ("そのブランチ名は使えません", "Invalid branch name"),
+        "branch_not_found" => ("そのブランチはありません", "Branch not found"),
+        "branch_exists" => ("そのブランチはすでにあります", "Branch already exists"),
+        "need_yes" => (
+            "確認が必要ですが、対話できない環境です。--yes を付けてください。",
+            "Confirmation is required but this is not an interactive terminal. Pass --yes.",
+        ),
+        "usage_error" => ("使い方の間違いです", "Usage error"),
+        "scan_failed" => (
+            "秘密情報チェックに失敗したので止めました（安全側に倒します）。",
+            "The secret check failed, so this was stopped to be safe.",
+        ),
+        "scan_too_large" => ("大きすぎてチェックできません", "too large to scan"),
+        "public_confirm" => (
+            "公開（public）リポジトリとして作ります。誰でも見られます。いいですか？ [Y/n] ",
+            "Create this as a public repository? Anyone will be able to see it. [Y/n] ",
+        ),
+        "go_confirm_push_only" => (
+            "push待ちのコミットをpushしますか？ [Y/n] ",
+            "Push the waiting commits? [Y/n] ",
+        ),
+        "need_commit" => (
+            "まだコミットがありません。先に `sgit go` か `sgit commit` でコミットしてください。",
+            "There are no commits yet. Commit first with `sgit go` or `sgit commit`.",
+        ),
+        "cancelled_staged" => (
+            "やめました。追加済みの変更はステージに残っています（`sgit unstage` で外せます）。",
+            "Cancelled. Staged changes remain staged (undo with `sgit unstage`).",
+        ),
+        "committed_not_pushed" => (
+            "コミットは済んでいますが、pushは止めました。",
+            "The commit was made, but the push was stopped.",
+        ),
         "deleted_branch" => ("ブランチを消しました", "Deleted branch"),
         "setting_saved" => ("設定を保存しました", "Saved setting"),
         "setting_lang" => ("言語", "Language"),

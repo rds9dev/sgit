@@ -1,11 +1,19 @@
 #!/bin/sh
 set -eu
+umask 022
 
 repo="rds9dev/safe-git-push"
 asset="sgit-x86_64-unknown-linux-musl.tar.gz"
-bin_dir="${SGIT_INSTALL_DIR:-$HOME/.local/bin}"
 version="${1:-${SGIT_VERSION:-latest}}"
+bin_dir="${SGIT_INSTALL_DIR:-${HOME:-}/.local/bin}"
 
+case "$(uname -s)" in
+  Linux) ;;
+  *)
+    echo "ごめん、今のリリースはLinux用だけです（このマシン: $(uname -s)）" >&2
+    exit 1
+    ;;
+esac
 case "$(uname -m)" in
   x86_64|amd64) ;;
   *)
@@ -14,51 +22,175 @@ case "$(uname -m)" in
     ;;
 esac
 
-if [ "$version" = "latest" ]; then
-  url="https://github.com/$repo/releases/latest/download/$asset"
-else
+# バージョンは vX.Y.Z 形式（プレリリース付き可）か latest のみ。
+# URLにそのまま入るので、パスに使える文字はここで止める。
+if [ "$version" != "latest" ]; then
   case "$version" in
     v*) ;;
     *) version="v$version" ;;
   esac
-  url="https://github.com/$repo/releases/download/$version/$asset"
+  core="${version#v}"
+  case "$core" in
+    *[!0-9A-Za-z.+-]*|*..*|.*|*.|*.-*|*-.*)
+      echo "バージョンの形式が不正です: $version（例: v0.2.0）" >&2
+      exit 1
+      ;;
+  esac
+  base="${core%%-*}"
+  case "$base" in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *)
+      echo "バージョンの形式が不正です: $version（例: v0.2.0）" >&2
+      exit 1
+      ;;
+  esac
+  case "$base" in
+    *.*.*.*)
+      echo "バージョンの形式が不正です: $version（例: v0.2.0）" >&2
+      exit 1
+      ;;
+  esac
 fi
+
+# インストール先: 絶対パスのみ。rcファイルへ書くので、シェルで
+# 意味を持つ文字が入っていたら止める。
+case "$bin_dir" in
+  /*) ;;
+  *)
+    echo "SGIT_INSTALL_DIR は絶対パスで指定してください: $bin_dir" >&2
+    exit 1
+    ;;
+esac
+case "$bin_dir" in
+  *'"'*|*'$'*|*'`'*|*':'*|*"'"*|*'\'*|*'
+'*)
+    echo "SGIT_INSTALL_DIR に使えない文字が入っています: $bin_dir" >&2
+    exit 1
+    ;;
+esac
+case "/$bin_dir/" in
+  */../*)
+    echo "SGIT_INSTALL_DIR に .. は使えません: $bin_dir" >&2
+    exit 1
+    ;;
+esac
+bin_dir="${bin_dir%/}"
+[ -n "$bin_dir" ] || bin_dir="/"
+
+if [ "$version" = "latest" ]; then
+  base_url="https://github.com/$repo/releases/latest/download"
+else
+  base_url="https://github.com/$repo/releases/download/$version"
+fi
+
+command -v curl >/dev/null 2>&1 || {
+  echo "curlが必要です" >&2
+  exit 1
+}
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
+download() {
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --connect-timeout 10 --max-time 180 "$1" -o "$2"
+}
+
 echo "sgitをダウンロード中..."
-if command -v curl >/dev/null 2>&1; then
-  curl -fsSL "$url" -o "$tmp/$asset"
-elif command -v wget >/dev/null 2>&1; then
-  wget -q "$url" -O "$tmp/$asset"
+download "$base_url/$asset" "$tmp/$asset"
+
+# チェックサム: あれば必ず照合し、不一致は中止。旧リリースには
+# SHA256SUMS がないため、その場合は警告して続行する（GitHubへの
+# HTTPS接続自体は検証済み。理由は SECURITY-FIXES.md）。
+if download "$base_url/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null; then
+  expected="$(awk -v a="$asset" '$2 == a || $2 == "*" a {print $1}' "$tmp/SHA256SUMS" | head -n 1)"
+  case "$expected" in
+    *[!0-9a-f]*|'')
+      echo "SHA256SUMSに $asset の行がありません。中止します" >&2
+      exit 1
+      ;;
+  esac
+  if [ "${#expected}" -ne 64 ]; then
+    echo "SHA256SUMSの形式が不正です。中止します" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$tmp/$asset" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')"
+  else
+    echo "sha256sum がないのでチェックサムを照合できません。中止します" >&2
+    exit 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "チェックサムが一致しません。中止します" >&2
+    exit 1
+  fi
+  echo "チェックサムOK"
 else
-  echo "curlかwgetが必要です" >&2
-  exit 1
+  echo "警告: SHA256SUMSが見つかりません（旧リリース）。チェックサム照合なしで続行します" >&2
 fi
 
-tar -xzf "$tmp/$asset" -C "$tmp"
+# tarの中身は想定ファイルだけ。絶対パス・..・symlink等は展開前に止める。
+members="$(tar -tzf "$tmp/$asset")"
+printf '%s\n' "$members" | while IFS= read -r member; do
+  case "$member" in
+    sgit|./sgit|README.md|./README.md|LICENSE|./LICENSE|.|./) ;;
+    *)
+      echo "想定外のファイルが入っています: $member" >&2
+      exit 1
+      ;;
+  esac
+done
+tar -tvzf "$tmp/$asset" | while IFS= read -r line; do
+  case "$line" in
+    -*|d*) ;;
+    *)
+      echo "通常ファイル以外が入っています: $line" >&2
+      exit 1
+      ;;
+  esac
+done
+
+mkdir -p "$tmp/extract"
+tar -xzf "$tmp/$asset" -C "$tmp/extract"
+[ -f "$tmp/extract/sgit" ] && [ ! -L "$tmp/extract/sgit" ] || {
+  echo "アーカイブに sgit がありません" >&2
+  exit 1
+}
+
 mkdir -p "$bin_dir"
-cp "$tmp/sgit" "$bin_dir/sgit"
-chmod 755 "$bin_dir/sgit"
+if [ -L "$bin_dir/sgit" ]; then
+  echo "$bin_dir/sgit はsymlinkです。上書きしません" >&2
+  exit 1
+fi
+if [ -d "$bin_dir/sgit" ]; then
+  echo "$bin_dir/sgit はディレクトリです" >&2
+  exit 1
+fi
+staging="$bin_dir/.sgit.tmp.$$"
+trap 'rm -rf "$tmp"; rm -f "$staging"' EXIT INT TERM
+cp "$tmp/extract/sgit" "$staging"
+chmod 755 "$staging"
+mv -f "$staging" "$bin_dir/sgit"
 echo "インストール先: $bin_dir/sgit"
 
 case ":$PATH:" in
   *":$bin_dir:"*) ;;
   *)
     case "${SHELL:-}" in
-      */zsh) rc="$HOME/.zshrc" ;;
-      */bash) rc="$HOME/.bashrc" ;;
+      */zsh) rc="${HOME:-}/.zshrc" ;;
+      */bash) rc="${HOME:-}/.bashrc" ;;
       *) rc="" ;;
     esac
-    if [ -n "$rc" ]; then
+    if [ -n "$rc" ] && [ -n "${HOME:-}" ]; then
       if [ -f "$rc" ] && { grep -qF "$bin_dir" "$rc" || grep -qF '$HOME/.local/bin' "$rc"; }; then
         echo "PATHの設定は$rcに既にあります"
       else
-        if [ "$bin_dir" = "$HOME/.local/bin" ]; then
+        if [ "$bin_dir" = "${HOME:-}/.local/bin" ]; then
           line='export PATH="$HOME/.local/bin:$PATH"'
         else
-          line="export PATH=\"$bin_dir:\$PATH\""
+          line="export PATH='$bin_dir':\"\$PATH\""
         fi
         printf '\n# sgit\n%s\n' "$line" >> "$rc"
         echo "$rcにPATHを追加しました"
