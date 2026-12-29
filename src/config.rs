@@ -194,14 +194,31 @@ pub fn merge_key(content: &str, key: &str, value: &str) -> String {
 /// failure (permission, invalid UTF-8, ...) aborts the save
 /// instead of overwriting the existing config with a blank one.
 fn read_existing_config(path: &std::path::Path) -> Result<String, String> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(content),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!(
+    // Check the type first: on Windows, reading a directory fails
+    // with a NotFound-flavoured error, which must not be mistaken
+    // for "no config yet".
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!(
+                "existing config {} is not a regular file; not overwriting it",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => {
+            return Err(format!(
+                "cannot stat existing config {}: {e}; not overwriting it",
+                path.display()
+            ));
+        }
+    }
+    std::fs::read_to_string(path).map_err(|e| {
+        format!(
             "cannot read existing config {}: {e}; not overwriting it",
             path.display()
-        )),
-    }
+        )
+    })
 }
 
 pub fn save_lang(lang: Lang) -> Result<PathBuf, String> {
