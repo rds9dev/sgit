@@ -29,6 +29,13 @@ pub fn scrub_env(cmd: &mut Command) {
         "GIT_PREFIX",
         "GIT_CONFIG",
         "GIT_CONFIG_COUNT",
+        // GIT_CONFIG_PARAMETERS is how -c options are passed to
+        // child git processes; scrub it like GIT_CONFIG_COUNT.
+        // GIT_CONFIG_GLOBAL / SYSTEM are deliberately kept: they
+        // are user-chosen config locations (identity lives
+        // there), and an attacker who controls the environment
+        // could equally point HOME at a hostile .gitconfig.
+        "GIT_CONFIG_PARAMETERS",
         "GIT_EXTERNAL_DIFF",
         "GIT_PAGER",
         "GH_REPO",
@@ -42,6 +49,9 @@ pub fn scrub_env(cmd: &mut Command) {
         }
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    // Replace refs must not make the scanned content differ from
+    // the pushed content.
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
 }
 
 pub fn run(args: &[&str]) -> Result<Output, String> {
@@ -151,7 +161,11 @@ pub fn upstream_ref() -> Result<Option<String>, String> {
         return Ok(if text.is_empty() { None } else { Some(text) });
     }
     let err = String::from_utf8_lossy(&output.stderr).to_string();
-    if err.contains("no upstream") || err.contains("does not point to a branch") {
+    if err.contains("no upstream")
+        || err.contains("does not point to a branch")
+        || err.contains("no such branch")
+    {
+        // Unborn branch (no commits yet) also lands here.
         Ok(None)
     } else {
         Err(out::clean_error(err.trim()))
@@ -249,11 +263,10 @@ pub fn tracked_files() -> Result<Vec<String>, String> {
     nul_list(&["ls-files", "-z", "--full-name"])
 }
 
-pub fn head_files() -> Result<Vec<String>, String> {
-    if !has_head()? {
-        return Ok(Vec::new());
-    }
-    nul_list(&["ls-tree", "-r", "--name-only", "-z", "HEAD"])
+/// Files in a specific commit, pinned by SHA so a concurrent HEAD
+/// move cannot change what was scanned.
+pub fn files_at(sha: &str) -> Result<Vec<String>, String> {
+    nul_list(&["ls-tree", "-r", "--name-only", "-z", sha])
 }
 
 pub const MAX_DIFF_BYTES: usize = 10_000_000;
@@ -300,6 +313,7 @@ pub fn staged_diff() -> Result<String, String> {
 
 pub const DETACHED: &str = "sgit:detached-head";
 pub const DESTINATION_UNVERIFIED: &str = "sgit:destination-unverified:";
+pub const HEAD_CHANGED: &str = "sgit:head-changed-during-scan";
 
 /// What a push would send, verified against the actual push
 /// destination. `head` is the exact SHA that was scanned; the push
@@ -344,13 +358,18 @@ fn rev_list(args: &[&str]) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Build the push plan. With an origin, the actual push destination
-/// (pushurl / pushInsteadOf included, via `remote get-url --push`)
-/// is queried with ls-remote: local remote-tracking alone never
-/// decides what is already pushed. If the destination branch is
-/// absent or its SHA differs from local tracking, the whole history
-/// is treated as unpushed. ls-remote failure is an error: an
-/// unverifiable destination is never pushed to.
+/// Build the push plan. With an origin, every actual push
+/// destination (all pushurls / pushInsteadOf included, via
+/// `remote get-url --push --all`) is queried with ls-remote:
+/// `git push origin` sends to all of them, so verifying only the
+/// first would let an unverified second destination receive the
+/// whole history unscanned. Local remote-tracking alone never
+/// decides what is already pushed. The incremental range is used
+/// only when every destination branch matches local tracking;
+/// if any destination branch is absent or differs, the whole
+/// history is treated as unpushed. ls-remote failure on any
+/// destination is an error: an unverifiable destination is never
+/// pushed to. All enumeration is pinned to the scanned head SHA.
 pub fn push_plan() -> Result<PushPlan, String> {
     let branch = branch()?;
     if branch.is_empty() || !valid_branch_name(&branch)? {
@@ -360,32 +379,37 @@ pub fn push_plan() -> Result<PushPlan, String> {
     if !has_origin()? {
         return Ok(PushPlan {
             branch,
+            commits: rev_list(&["rev-list", &head])?,
             head,
             remote_sha: None,
-            commits: rev_list(&["rev-list", "HEAD"])?,
             verified: false,
             full_history: true,
         });
     }
-    let push_url = out(&["remote", "get-url", "--push", "origin"])?
-        .trim()
-        .to_string();
-    if push_url.is_empty() {
+    let push_urls: Vec<String> = out(&["remote", "get-url", "--push", "--all", "origin"])?
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if push_urls.is_empty() {
         return Err("origin push URL is empty".to_string());
     }
     let refname = format!("refs/heads/{branch}");
-    let output = run(&["ls-remote", &push_url, &refname])?;
-    if !output.status.success() {
-        return Err(format!(
-            "{}{}",
-            DESTINATION_UNVERIFIED,
-            out::clean_error(String::from_utf8_lossy(&output.stderr).trim())
+    let mut remote_shas: Vec<Option<String>> = Vec::new();
+    for push_url in &push_urls {
+        let output = run(&["ls-remote", push_url, &refname])?;
+        if !output.status.success() {
+            return Err(format!(
+                "{}{}",
+                DESTINATION_UNVERIFIED,
+                out::clean_error(String::from_utf8_lossy(&output.stderr).trim())
+            ));
+        }
+        remote_shas.push(parse_ls_remote(
+            &String::from_utf8_lossy(&output.stdout),
+            &refname,
         ));
     }
-    let remote_sha = parse_ls_remote(
-        &String::from_utf8_lossy(&output.stdout),
-        &refname,
-    );
     let tracking = {
         let output = run(&[
             "rev-parse",
@@ -403,15 +427,32 @@ pub fn push_plan() -> Result<PushPlan, String> {
             }
         }
     };
-    let (commits, full_history) = match (&remote_sha, &tracking) {
-        (Some(remote), Some(local)) if remote == local => {
+    // Incremental only if every destination agrees with tracking.
+    let agreed = match &tracking {
+        Some(local)
+            if remote_shas
+                .iter()
+                .all(|r| r.as_deref() == Some(local.as_str())) =>
+        {
+            Some(local.clone())
+        }
+        _ => None,
+    };
+    let (commits, full_history) = match &agreed {
+        Some(remote) => {
             if *remote == head {
                 (Vec::new(), false)
             } else {
-                (rev_list(&["rev-list", &format!("{remote}..HEAD")])?, false)
+                (rev_list(&["rev-list", &format!("{remote}..{head}")])?, false)
             }
         }
-        _ => (rev_list(&["rev-list", "HEAD"])?, true),
+        None => (rev_list(&["rev-list", &head])?, true),
+    };
+    // Report a single remote SHA only when all destinations agree
+    // on one; otherwise null (they differ / some are absent).
+    let remote_sha = match remote_shas.first() {
+        Some(first) if remote_shas.iter().all(|r| r == first) => first.clone(),
+        _ => None,
     };
     Ok(PushPlan {
         branch,
@@ -426,15 +467,15 @@ pub fn push_plan() -> Result<PushPlan, String> {
 /// Local estimate of unpushed commits (no network). Only for
 /// display/dry-run guidance; never the basis for an actual push.
 pub fn unpushed_commits_local() -> Result<Vec<String>, String> {
-    if !has_head()? {
+    let Some(head) = head_sha()? else {
         return Ok(Vec::new());
-    }
+    };
     let branch = branch()?;
     if has_origin()? && !branch.is_empty() {
         let tracking = format!("refs/remotes/origin/{branch}");
         let output = run(&["rev-parse", "--verify", "--quiet", &tracking])?;
         if output.status.success() {
-            return rev_list(&["rev-list", &format!("{tracking}..HEAD")]);
+            return rev_list(&["rev-list", &format!("{tracking}..{head}")]);
         }
         if output.status.code() != Some(1) {
             return Err(out::clean_error(
@@ -442,12 +483,12 @@ pub fn unpushed_commits_local() -> Result<Vec<String>, String> {
             ));
         }
     }
-    rev_list(&["rev-list", "HEAD"])
+    rev_list(&["rev-list", &head])
 }
 
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-fn scan_commits(commits: &[String]) -> Result<Vec<Finding>, String> {
+fn scan_commits(commits: &[String], head: &str) -> Result<Vec<Finding>, String> {
     if commits.len() > 1000 {
         return Err(TOO_LARGE.to_string());
     }
@@ -486,8 +527,20 @@ fn scan_commits(commits: &[String]) -> Result<Vec<Finding>, String> {
             &message,
             &format!("commit {short} message"),
         ));
+        // Author/committer identity is published with the commit;
+        // a token in user.name / user.email must not slip through.
+        let identity = out(&[
+            "log",
+            "-1",
+            "--format=%an%n%ae%n%cn%n%ce",
+            commit,
+        ])?;
+        findings.extend(scan::scan_text(
+            &identity,
+            &format!("commit {short} author"),
+        ));
     }
-    findings.extend(scan::scan_file_names(&head_files()?, "tracked_secret"));
+    findings.extend(scan::scan_file_names(&files_at(head)?, "tracked_secret"));
     Ok(scan::dedupe(findings))
 }
 
@@ -497,7 +550,13 @@ fn scan_commits(commits: &[String]) -> Result<Vec<Finding>, String> {
 /// must be used as the push refspec source.
 pub fn scan_unpushed() -> Result<(Vec<Finding>, PushPlan), String> {
     let plan = push_plan()?;
-    let mut findings = scan_commits(&plan.commits)?;
+    let mut findings = scan_commits(&plan.commits, &plan.head)?;
+    // If HEAD or the branch moved while scanning, the scanned set
+    // may no longer be what the user expects to push. Stop and
+    // let them retry instead of pushing a stale snapshot.
+    if head_sha()?.as_deref() != Some(plan.head.as_str()) || branch()? != plan.branch {
+        return Err(HEAD_CHANGED.to_string());
+    }
     findings.extend(scan::scan_text(&plan.branch, "(branch name)"));
     Ok((scan::dedupe(findings), plan))
 }

@@ -138,6 +138,7 @@ impl Ctx {
             match f.kind {
                 "tracked_secret" => push("secret_hint_tracked"),
                 "secret_file" => push("secret_hint_file"),
+                "secret_in_path" => push("secret_hint_path"),
                 "scan_too_large" => push("secret_hint_too_large"),
                 "scan_failed" => push("secret_hint_value"),
                 _ => {
@@ -188,6 +189,9 @@ impl Ctx {
                 line: None,
                 kind: "scan_too_large",
             }]);
+        }
+        if e == git::HEAD_CHANGED {
+            return self.fail_code(1, "head_changed", self.t("head_changed"));
         }
         if e == git::DETACHED {
             return self.fail_code(1, "detached_head", self.t("detached_head"));
@@ -454,7 +458,7 @@ sgit - gitをもっと分かりやすく。秘密情報の誤pushも止めます
   --dry-run        goの予行演習（何も変更しない）
   --lang ja|en     表示言語
 
-秘密情報チェックは、ステージ済みの変更だけでなく、push待ちの全コミット（追加行・ファイル名・コミットメッセージ）とブランチ名に対して行います。push先はls-remoteで確認し、食い違えば全履歴をチェックします。分割・符号化された秘密や未知形式は検出できません。
+秘密情報チェックは、ステージ済みの変更だけでなく、push待ちの全コミット（追加行・ファイル名・コミットメッセージ・作者情報）とブランチ名に対して行います。push先は全部ls-remoteで確認し、どれか食い違えば全履歴をチェックします。タグはpushしません。分割・符号化された秘密や未知形式は検出できません。
 "
         .to_string(),
         Lang::En => "\
@@ -483,7 +487,7 @@ Common options:
   --dry-run        rehearse `go` without changing anything
   --lang ja|en     display language
 
-The secret check covers staged changes, every unpushed commit (added lines, file names and commit messages) and the branch name. The push destination is verified with ls-remote; on any mismatch the whole history is scanned. Split or encoded secrets and unknown formats cannot be detected.
+The secret check covers staged changes, every unpushed commit (added lines, file names, commit messages and author identity) and the branch name. Every push destination is verified with ls-remote; on any mismatch the whole history is scanned. Tags are never pushed. Split or encoded secrets and unknown formats cannot be detected.
 "
         .to_string(),
     }
@@ -805,10 +809,29 @@ fn do_push(ctx: &Ctx, plan: &git::PushPlan) -> Result<PushOutcome, ExitCode> {
     let upstream = git::upstream_ref().map_err(|e| {
         ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")))
     })?;
+    // --no-follow-tags / --no-mirror / --no-tags: config such as
+    // push.followTags=true or remote.origin.mirror must never
+    // send refs (tags) that were not scanned. Only the scanned
+    // branch refspec goes out.
     let result = if upstream.as_deref() == Some(expected_upstream.as_str()) {
-        git::out(&["push", "origin", &refspec])
+        git::out(&[
+            "push",
+            "--no-follow-tags",
+            "--no-mirror",
+            "--no-tags",
+            "origin",
+            &refspec,
+        ])
     } else {
-        git::out(&["push", "-u", "origin", &refspec])
+        git::out(&[
+            "push",
+            "-u",
+            "--no-follow-tags",
+            "--no-mirror",
+            "--no-tags",
+            "origin",
+            &refspec,
+        ])
     };
     result.map_err(|e| ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))))?;
     Ok(PushOutcome::Pushed)
@@ -1798,7 +1821,7 @@ fn cmd_init(ctx: &Ctx, args: &[String]) -> ExitCode {
             out::json_str(if ctx.opts.public { "public" } else { "private" }),
             pushed,
             out::json_str(&out::clean(text.trim())),
-            out::json_str(&root),
+            out::json_str(&out::clean(&root)),
             root_differs,
             ctx.allow_json()
         );
@@ -1913,7 +1936,7 @@ fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
                         println!(
                             "{{\"ok\":true,\"command\":\"setting\",\"lang\":{},\"path\":{}}}",
                             out::json_str(lang.code()),
-                            out::json_str(&path.to_string_lossy())
+                            out::json_str(&out::clean(&path.to_string_lossy()))
                         );
                     } else {
                         println!(
@@ -1937,7 +1960,7 @@ fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
             "{{\"ok\":true,\"command\":\"setting\",\"lang\":{},\"path\":{}}}",
             out::json_str(ctx.lang.code()),
             path.as_ref()
-                .map(|p| out::json_str(&p.to_string_lossy()))
+                .map(|p| out::json_str(&out::clean(&p.to_string_lossy())))
                 .unwrap_or_else(|| "null".to_string())
         );
     } else {

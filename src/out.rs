@@ -138,13 +138,16 @@ pub fn mask_secrets(s: &str) -> String {
 }
 
 pub fn clean_error(s: &str) -> String {
-    sanitize(&mask_secrets(s))
+    // Sanitize first, then mask: removing control/escape bytes
+    // can re-join a split token, and the masker must see the
+    // re-joined form.
+    mask_secrets(&sanitize(s))
 }
 
 /// Sanitize + mask for success output (commit messages, log
 /// subjects, branch names, ...), not just errors.
 pub fn clean(s: &str) -> String {
-    sanitize(&mask_secrets(s))
+    mask_secrets(&sanitize(s))
 }
 
 #[cfg(test)]
@@ -167,6 +170,14 @@ mod tests {
         let masked = mask_secrets(&format!("token ghp_{} end", "a".repeat(36)));
         assert_eq!(masked, "token ghp_*** end");
         assert_eq!(mask_secrets("https://github.com/x"), "https://github.com/x");
+    }
+
+    #[test]
+    fn clean_masks_rejoined_token() {
+        // Control byte removal re-joins the value; masking runs
+        // after sanitizing so it still gets masked.
+        let cleaned = clean("password = \"hunter2\x07hunter2\"");
+        assert!(!cleaned.contains("hunter2"), "{cleaned}");
     }
 
     #[test]

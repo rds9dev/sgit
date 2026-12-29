@@ -46,6 +46,11 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         "secret_file" => ("機密ファイル", "secret file"),
         "secret_value" => ("秘密情報っぽい値", "possible secret value"),
         "tracked_secret" => ("追跡済みの機密ファイル", "tracked secret file"),
+        "secret_in_path" => ("ファイル名・パス内の秘密情報", "secret in file name/path"),
+        "secret_hint_path" => (
+            "ファイル名やフォルダ名自体に秘密情報が入っています。名前を変えてください。すでにコミット済みの場合は履歴から消す必要があります。",
+            "The file or folder name itself contains a secret. Rename it. If it is already committed, it must be removed from history.",
+        ),
         "branch" => ("ブランチ", "Branch"),
         "staged" => ("コミット予定", "Staged"),
         "unstaged" => ("未ステージの変更", "Unstaged changes"),
@@ -104,6 +109,10 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         "detached_head" => (
             "detached HEAD状態です（ブランチにいません）。`sgit branch <name>` でブランチを作ってからpushしてください。",
             "Detached HEAD: you are not on a branch. Create one with `sgit branch <name>` before pushing.",
+        ),
+        "head_changed" => (
+            "チェック中にHEADが変わったので止めました。もう一度実行してください。",
+            "HEAD changed during the secret check, so this was stopped. Please run it again.",
         ),
         "invalid_branch" => ("そのブランチ名は使えません", "Invalid branch name"),
         "branch_not_found" => ("そのブランチはありません", "Branch not found"),

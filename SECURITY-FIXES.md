@@ -6,6 +6,29 @@
 
 タグ／リリースはまだ打っていない。以下はmainに入った分。
 
+### 追加レビュー第3回（DeepSeek）対応済み
+
+- 複数push URL: `remote get-url --push --all` で全push先を取得し、全先を `ls-remote` で確認する。増分スキャンは全先がローカルのremote-trackingと一致したときだけ。どれか1つでもブランチ不在・不一致なら全履歴をスキャンし、どれか1つでも確認できなければpushしない。
+- タグ: pushは `--no-follow-tags --no-mirror --no-tags` 明示。`push.followTags=true` や `remote.origin.mirror` があっても、スキャンしていないタグ等のrefは送らない。
+- Unicode小文字化のバイト長変化（U+0130等）で認証ヘッダ検出・マスクがずれる問題: オフセットを使う検索は全てASCII小文字化に変更（Discord webhookのpanic経路含む）。
+- マスクの追従: 代入のセパレータ解析と値スパンをスキャナと共通化。型注釈・Go/Java宣言・文字列プレフィックス（f/rb/r#""#）・三重クォート・`.=`・YAMLブロックスカラー・Digest認証もマスクする。`out::clean` は sanitize→mask の順にし、制御文字除去で再結合したトークンもマスクする。
+- ファイル名・作者情報: パス全体（ディレクトリ名含む）を秘密値スキャンし `secret_in_path` としてブロック。push待ちコミットの author/committer 名・メールもスキャンする。
+- プレースホルダ: 引用リテラル `"config.<秘密>"` / `"$<秘密>"` はコード参照として扱わず、尾部が明らかに名前（config.api_key、$API_KEY）のときだけ例外。単一ケースの長い英数字列（config.deadbeef1234567890、config.AAAA…）も名前扱いしない。繰り返し文字（aaaaaaaa）はプレースホルダにしない（xxxx/****/0000のみ）。
+- パターン追加: YAMLブロックスカラー（複数行）、三重クォート複数行、接続文字列（connection_stringキー＋引用内のAccountKey=/Password=再帰スキャン）、パスワードなしURL userinfoのトークン、Digest/Proxy-Authorization、example/localhostホストでも実パスワードは検出（プレースホルダ値のみ除外）、GitLab/Notion/Docker/Linear等のトークンプレフィックス。
+- TOCTOU: push計画の列挙（rev-list・ls-tree）は取得済みhead SHAに固定。スキャン中にHEAD/ブランチが動いたら止めて再実行を促す。
+- symlink: `read_link` 失敗は scan_failed でブロック（fail-open除去）。
+- 環境変数: `GIT_CONFIG_PARAMETERS` を除去し、`GIT_NO_REPLACE_OBJECTS=1` を設定（replace refでスキャン内容とpush内容がずれないように）。
+- JSON: initの `root`、settingの `path` もマスクする。
+- リリース: タグコミットが `origin/main` の祖先でなければリリースを止める（fetch-depth: 0＋merge-base検証）。
+- ついでに、コミット前のリポジトリ（unborn branch）で origin があると `go` / `status` が落ちる問題を修正。
+
+### 第3回の判断事項
+
+- `GIT_CONFIG_GLOBAL` / `GIT_CONFIG_SYSTEM` は除去しない。理由: 利用者が意図して置いた設定場所で、identity（user.name/email）がそこにある場合にコミットが壊れる。環境変数を制御できる攻撃者は `HOME` を差し替えて偽の `.gitconfig` を読ませることもできるため、GLOBAL/SYSTEMだけ除去しても防御にならない。`-c` 相当の注入経路である `GIT_CONFIG_PARAMETERS` / `GIT_CONFIG_COUNT` 系は除去する。
+- リリースタグの保護（protected tag / environment承認）はGitHub側の設定で、コードでは完結しない。main祖先検証で「mainに入っていないコードのリリース」は止まるが、タグ作成権限を持つアカウント侵害そのものへの対策は、yutoがリポジトリ設定でタグ保護を有効化する必要がある。artifact attestation / 署名は未導入。
+- example/localhostホストのURL認証情報も、値がプレースホルダでなければブロックする（開発用DBパスワードをコミットしている場合は `--allow-secrets` かプレースホルダ化が必要）。
+- 引用リテラルの `config.<名前>` は名前らしい尾部だけ例外にしたため、`"config.myApiKey"` のようなcamelCase参照文字列はブロックされる場合がある（コード参照は引用なしで書く想定）。
+
 ### 対応済み
 
 - push先の実在検証: `push` / `go` / `init --push` は、実際のpush先（pushurl・pushInsteadOf込みで `remote get-url --push`）を `ls-remote` で確認する。push先ブランチがない、またはSHAがローカルのremote-trackingと食い違う場合は全履歴をスキャンする。確認できない場合はpushしない。pushはスキャン済みコミットSHAをrefspecに使うので、スキャン後に作られたコミットは送られない。`init --push` は作成後に再スキャンしてからpushする（ghの `--push` は使わない）。
