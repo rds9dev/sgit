@@ -34,15 +34,24 @@ if [ "$version" != "latest" ]; then
       ;;
   esac
   base="${core%%-*}"
+  # Exactly three numeric components: 1.2.3abc must not pass
+  # just because a glob * would swallow the tail.
   case "$base" in
-    [0-9]*.[0-9]*.[0-9]*) ;;
-    *)
+    *[!0-9.]*|.*|*.|*..*)
       echo "バージョンの形式が不正です: $version（例: v0.2.0）" >&2
       exit 1
       ;;
   esac
   case "$base" in
-    *.*.*.*)
+    [0-9]*.[0-9]*.[0-9]*)
+      case "$base" in
+        *.*.*.*)
+          echo "バージョンの形式が不正です: $version（例: v0.2.0）" >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    *)
       echo "バージョンの形式が不正です: $version（例: v0.2.0）" >&2
       exit 1
       ;;
@@ -198,7 +207,10 @@ case ":$PATH:" in
       *) rc="" ;;
     esac
     if [ -n "$rc" ] && [ -n "${HOME:-}" ]; then
-      if [ -f "$rc" ] && { grep -qF "$bin_dir" "$rc" || grep -qF '$HOME/.local/bin' "$rc"; }; then
+      # Skip only when this bin_dir is already on the rc PATH.
+      # The $HOME/.local/bin spelling counts only for the
+      # default install dir, not a custom SGIT_INSTALL_DIR.
+      if [ -f "$rc" ] && { grep -qF "$bin_dir" "$rc" || { [ "$bin_dir" = "${HOME:-}/.local/bin" ] && { grep -qF '$HOME/.local/bin' "$rc" || grep -qF '${HOME}/.local/bin' "$rc"; }; }; }; then
         echo "PATHの設定は$rcに既にあります"
       else
         mkdir -p "$(dirname "$rc")"

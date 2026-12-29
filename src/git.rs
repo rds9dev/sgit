@@ -9,7 +9,104 @@ pub fn set_root(root: &str) {
     if let Ok(mut slot) = ROOT.lock() {
         *slot = Some(root.to_string());
     }
-    scan::load_sgitignore(root);
+    // .sgitignore is deliberately not loaded here: rules come
+    // from the snapshot being scanned (index / tip commit), so
+    // an untracked working-tree .sgitignore cannot suppress
+    // findings. See load_sgitignore_index / _commit.
+}
+
+pub fn root_is_set() -> bool {
+    root().is_some()
+}
+
+/// State of the .sgitignore in a snapshot, for doctor output.
+pub struct SgitignoreState {
+    pub present: bool,
+    pub rules: usize,
+    pub invalid: usize,
+    pub content: Option<String>,
+}
+
+fn load_sgitignore_snapshot(
+    list_args: &[&str],
+    show_spec: &str,
+) -> Result<SgitignoreState, String> {
+    let listing = out(list_args)?;
+    let entries: Vec<&str> = listing.split('\0').filter(|e| !e.is_empty()).collect();
+    if entries.is_empty() {
+        scan::set_sgitignore(None);
+        return Ok(SgitignoreState {
+            present: false,
+            rules: 0,
+            invalid: 0,
+            content: None,
+        });
+    }
+    let mode = entries[0].split_whitespace().next().unwrap_or("");
+    if entries.len() > 1 || !matches!(mode, "100644" | "100755") {
+        // Conflict stages, a symlink or a gitlink named
+        // .sgitignore: no rules, fail closed.
+        scan::set_sgitignore(None);
+        return Ok(SgitignoreState {
+            present: true,
+            rules: 0,
+            invalid: 1,
+            content: None,
+        });
+    }
+    let output = run(&["show", show_spec])?;
+    if !output.status.success() {
+        return Err(out::clean_error(
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ));
+    }
+    if output.stdout.len() > 65_536 {
+        scan::set_sgitignore(None);
+        return Ok(SgitignoreState {
+            present: true,
+            rules: 0,
+            invalid: 1,
+            content: None,
+        });
+    }
+    match String::from_utf8(output.stdout) {
+        Ok(content) => {
+            let (rules, invalid) = scan::set_sgitignore(Some(&content));
+            Ok(SgitignoreState {
+                present: true,
+                rules,
+                invalid,
+                content: Some(content),
+            })
+        }
+        Err(_) => {
+            scan::set_sgitignore(None);
+            Ok(SgitignoreState {
+                present: true,
+                rules: 0,
+                invalid: 1,
+                content: None,
+            })
+        }
+    }
+}
+
+/// Rules from the index: what the next commit would contain.
+/// Used for staged/commit/worktree/message checks.
+pub fn load_sgitignore_index() -> Result<SgitignoreState, String> {
+    load_sgitignore_snapshot(
+        &["ls-files", "-s", "-z", "--", ".sgitignore"],
+        ":.sgitignore",
+    )
+}
+
+/// Rules from a commit: the tip of what is being pushed or
+/// scanned in history.
+pub fn load_sgitignore_commit(sha: &str) -> Result<SgitignoreState, String> {
+    load_sgitignore_snapshot(
+        &["ls-tree", "-z", sha, "--", ".sgitignore"],
+        &format!("{sha}:.sgitignore"),
+    )
 }
 
 fn root() -> Option<String> {
@@ -173,6 +270,10 @@ pub fn ahead_behind() -> Result<(usize, usize), String> {
     if upstream_ref()?.is_none() {
         return Ok((0, 0));
     }
+    ahead_behind_upstream()
+}
+
+fn ahead_behind_upstream() -> Result<(usize, usize), String> {
     let text = out(&["rev-list", "--left-right", "--count", "HEAD...@{u}"])?;
     let mut parts = text.split_whitespace();
     let ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -270,17 +371,36 @@ pub const MAX_DIFF_BYTES: usize = 10_000_000;
 pub const MAX_TOTAL_DIFF_BYTES: usize = 32_000_000;
 pub const TOO_LARGE: &str = "sgit:diff-too-large";
 
-fn capped_diff(args: &[&str], budget: &mut usize) -> Result<String, String> {
+fn capped_diff(
+    args: &[&str],
+    budget: &std::sync::atomic::AtomicUsize,
+) -> Result<String, String> {
     let output = run(args)?;
     if !output.status.success() {
         return Err(out::clean_error(
             String::from_utf8_lossy(&output.stderr).trim(),
         ));
     }
-    if output.stdout.len() > MAX_DIFF_BYTES || output.stdout.len() > *budget {
+    if output.stdout.len() > MAX_DIFF_BYTES {
         return Err(TOO_LARGE.to_string());
     }
-    *budget -= output.stdout.len();
+    // Shared total budget across parallel commit scans: charge
+    // atomically, fail closed when it runs out.
+    let mut remaining = budget.load(std::sync::atomic::Ordering::SeqCst);
+    loop {
+        let Some(next) = remaining.checked_sub(output.stdout.len()) else {
+            return Err(TOO_LARGE.to_string());
+        };
+        match budget.compare_exchange_weak(
+            remaining,
+            next,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(actual) => remaining = actual,
+        }
+    }
     // UTF-16 file content arrives as ASCII bytes interleaved with
     // NULs. Removing the NULs restores the ASCII text (secret
     // shapes are ASCII) so it can be scanned like any other line.
@@ -302,10 +422,10 @@ const DIFF_FLAGS: &[&str] = &[
 ];
 
 pub fn staged_diff() -> Result<String, String> {
-    let mut budget = MAX_TOTAL_DIFF_BYTES;
+    let budget = std::sync::atomic::AtomicUsize::new(MAX_TOTAL_DIFF_BYTES);
     let mut args = vec!["diff", "--cached"];
     args.extend(DIFF_FLAGS);
-    capped_diff(&args, &mut budget)
+    capped_diff(&args, &budget)
 }
 
 pub const DETACHED: &str = "sgit:detached-head";
@@ -380,7 +500,15 @@ pub fn push_plan() -> Result<PushPlan, String> {
     let refname = format!("refs/heads/{branch}");
     let mut remote_shas: Vec<Option<String>> = Vec::new();
     for push_url in &push_urls {
-        let output = run(&["ls-remote", push_url, &refname])?;
+        if push_url.starts_with('-') {
+            // A crafted pushurl must never be parsed as a git
+            // option (--upload-pack=... and friends).
+            return Err(format!(
+                "{DESTINATION_UNVERIFIED}push URL starts with '-': {}",
+                out::clean(push_url)
+            ));
+        }
+        let output = run(&["ls-remote", "--", push_url, &refname])?;
         if !output.status.success() {
             return Err(format!(
                 "{}{}",
@@ -447,18 +575,21 @@ pub fn push_plan() -> Result<PushPlan, String> {
     })
 }
 
-/// Local estimate of unpushed commits (no network). Only for
-/// display/dry-run guidance; never the basis for an actual push.
-pub fn unpushed_commits_local() -> Result<Vec<String>, String> {
+/// Ahead/behind for status display, reusing the branch the
+/// caller already resolved. Without an upstream, ahead is the
+/// local remote-tracking estimate.
+pub fn ahead_behind_for(branch: &str) -> Result<(usize, usize), String> {
+    if upstream_ref()?.is_some() {
+        return ahead_behind_upstream();
+    }
     let Some(head) = head_sha()? else {
-        return Ok(Vec::new());
+        return Ok((0, 0));
     };
-    let branch = branch()?;
     if has_origin()? && !branch.is_empty() {
         let tracking = format!("refs/remotes/origin/{branch}");
         let output = run(&["rev-parse", "--verify", "--quiet", &tracking])?;
         if output.status.success() {
-            return rev_list(&["rev-list", &format!("{tracking}..{head}")]);
+            return Ok((rev_list(&["rev-list", &format!("{tracking}..{head}")])?.len(), 0));
         }
         if output.status.code() != Some(1) {
             return Err(out::clean_error(
@@ -466,7 +597,7 @@ pub fn unpushed_commits_local() -> Result<Vec<String>, String> {
             ));
         }
     }
-    rev_list(&["rev-list", &head])
+    Ok((rev_list(&["rev-list", &head])?.len(), 0))
 }
 
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -475,53 +606,130 @@ fn scan_commits(commits: &[String], head: &str) -> Result<Vec<Finding>, String> 
     if commits.len() > 1000 {
         return Err(TOO_LARGE.to_string());
     }
-    let mut findings = Vec::new();
-    let mut budget = MAX_TOTAL_DIFF_BYTES;
-    for commit in commits {
-        let parent_output = run(&["rev-parse", "--verify", "--quiet", &format!("{commit}^")])?;
-        let parent = match parent_output.status.code() {
-            Some(0) => String::from_utf8_lossy(&parent_output.stdout)
-                .trim()
-                .to_string(),
-            // Root commit: diff against the empty tree.
-            Some(1) => EMPTY_TREE.to_string(),
-            _ => {
-                return Err(out::clean_error(
-                    String::from_utf8_lossy(&parent_output.stderr).trim(),
-                ))
-            }
-        };
-        let mut args = vec!["diff", &parent, commit];
+    // Rules from the tip commit being scanned/pushed, never
+    // from the working tree.
+    load_sgitignore_commit(head)?;
+    if commits.is_empty() {
+        let findings = scan::scan_file_names(&files_at(head)?, "tracked_secret");
+        return Ok(scan::dedupe(scan::filter_ignored(findings)));
+    }
+    // Batch the per-commit metadata: parents in one rev-list,
+    // message + identity in one log, instead of 3 processes
+    // per commit. Commit ids come from rev-list output (hex),
+    // never from user input.
+    let mut parent_args: Vec<&str> = vec!["rev-list", "--parents", "--no-walk=unsorted"];
+    parent_args.extend(commits.iter().map(|c| c.as_str()));
+    let parents_text = out(&parent_args)?;
+    let mut parents: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for line in parents_text.lines() {
+        let mut parts = line.split_whitespace();
+        if let Some(commit) = parts.next() {
+            let parent = parts.next().unwrap_or(EMPTY_TREE).to_string();
+            parents.insert(commit.to_string(), parent);
+        }
+    }
+    let mut log_args: Vec<&str> = vec![
+        "log",
+        "--no-walk=unsorted",
+        "-z",
+        "--format=%H%x00%B%x00%an%x00%ae%x00%cn%x00%ce%x00",
+    ];
+    log_args.extend(commits.iter().map(|c| c.as_str()));
+    let meta_text = out(&log_args)?;
+    // Fields are NUL-separated, 7 per commit (the last is the
+    // empty record terminator). Messages/names cannot contain
+    // NUL, so this framing is unambiguous; anything else is a
+    // hard error, not a skipped commit.
+    let fields: Vec<&str> = meta_text.split('\0').collect();
+    if fields.len() != commits.len() * 7 + 1 {
+        return Err("could not read commit metadata".to_string());
+    }
+    let mut meta: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    for record in fields[..commits.len() * 7].chunks_exact(7) {
+        let identity = format!(
+            "{}\n{}\n{}\n{}",
+            record[2], record[3], record[4], record[5]
+        );
+        meta.insert(
+            record[0].to_string(),
+            (record[1].to_string(), identity),
+        );
+    }
+    if meta.len() != commits.len() || parents.len() != commits.len() {
+        return Err("could not read commit metadata".to_string());
+    }
+
+    let budget = std::sync::atomic::AtomicUsize::new(MAX_TOTAL_DIFF_BYTES);
+    let scan_one = |commit: &String| -> Result<Vec<Finding>, String> {
+        let parent = &parents[commit];
+        let mut args = vec!["diff", parent.as_str(), commit.as_str()];
         args.extend(DIFF_FLAGS);
-        let diff = capped_diff(&args, &mut budget)?;
-        findings.extend(scan::scan_diff(&diff));
+        let diff = capped_diff(&args, &budget)?;
+        let mut findings = scan::scan_diff(&diff);
         let names = nul_list(&[
             "diff",
             "--name-only",
             "-z",
             "--diff-filter=d",
-            &parent,
+            parent,
             commit,
         ])?;
         findings.extend(scan::scan_file_names(&names, "secret_file"));
-        let message = out(&["log", "-1", "--format=%B", commit])?;
         let short: String = commit.chars().take(7).collect();
+        let (message, identity) = &meta[commit];
         findings.extend(scan::scan_text(
-            &message,
+            message,
             &format!("commit {short} message"),
         ));
-        // Author/committer identity is published with the commit;
-        // a token in user.name / user.email must not slip through.
-        let identity = out(&[
-            "log",
-            "-1",
-            "--format=%an%n%ae%n%cn%n%ce",
-            commit,
-        ])?;
+        // Author/committer identity is published with the
+        // commit; a token in user.name / user.email must not
+        // slip through.
         findings.extend(scan::scan_text(
-            &identity,
+            identity,
             &format!("commit {short} author"),
         ));
+        Ok(findings)
+    };
+    // Diffs are the remaining per-commit processes; run them in
+    // parallel chunks, preserving commit order in the result.
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    let mut findings: Vec<Finding> = Vec::new();
+    if threads <= 1 || commits.len() < 8 {
+        for commit in commits {
+            findings.extend(scan_one(commit)?);
+        }
+    } else {
+        let chunk = commits.len().div_ceil(threads);
+        let parts: Vec<Result<Vec<Finding>, String>> = std::thread::scope(|scope| {
+            let scan_one = &scan_one;
+            let handles: Vec<_> = commits
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        let mut acc = Vec::new();
+                        for commit in part {
+                            acc.extend(scan_one(commit)?);
+                        }
+                        Ok(acc)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("scan thread failed".to_string()))
+                })
+                .collect()
+        });
+        for part in parts {
+            findings.extend(part?);
+        }
     }
     findings.extend(scan::scan_file_names(&files_at(head)?, "tracked_secret"));
     Ok(scan::dedupe(scan::filter_ignored(findings)))

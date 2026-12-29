@@ -55,12 +55,24 @@ try {
         Write-Host "Checksum OK"
     }
 
-    # Only expected members, no links: check before extracting.
+    # Only expected members, no links: check names AND types
+    # before extracting (same checks as install.sh/update).
     $members = & tar -tzf $archive
     if ($LASTEXITCODE -ne 0) { throw "Could not read archive." }
+    $verbose = & tar -tvzf $archive
+    if ($LASTEXITCODE -ne 0) { throw "Could not read archive." }
+    if (@($members).Count -ne @($verbose).Count) { throw "Archive listing mismatch." }
     foreach ($member in $members) {
         if ($member -notin @("sgit.exe", "./sgit.exe", "README.md", "./README.md", "README_JP.md", "./README_JP.md", "LICENSE", "./LICENSE", ".", "./")) {
             throw "Unexpected file in archive: $member"
+        }
+    }
+    if (@($members | Select-Object -Unique).Count -ne @($members).Count) {
+        throw "Duplicate file in archive."
+    }
+    foreach ($line in $verbose) {
+        if (-not ($line.StartsWith("-") -or $line.StartsWith("d"))) {
+            throw "Non-regular file in archive: $line"
         }
     }
     $extract = Join-Path $tmp "extract"
@@ -68,10 +80,20 @@ try {
     & tar -xzf $archive -C $extract
     if ($LASTEXITCODE -ne 0) { throw "Could not extract archive." }
     $binary = Join-Path $extract "sgit.exe"
-    if (-not (Test-Path $binary)) { throw "Archive has no sgit.exe." }
+    $binaryItem = Get-Item $binary -ErrorAction SilentlyContinue
+    if (-not $binaryItem) { throw "Archive has no sgit.exe." }
+    if ($binaryItem.LinkType -or ($binaryItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Archive sgit.exe is a link, not a regular file."
+    }
 
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
     $dest = Join-Path $binDir "sgit.exe"
+    $destItem = Get-Item $dest -ErrorAction SilentlyContinue
+    if ($destItem -and ($destItem.LinkType -or ($destItem.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        # Never copy through a pre-planted link.
+        Remove-Item $dest -Force
+        $destItem = $null
+    }
     if (Test-Path $dest) {
         # A running sgit.exe cannot be overwritten; move it aside.
         $old = Join-Path $binDir "sgit.exe.old"

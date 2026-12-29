@@ -151,10 +151,41 @@ pub fn load_lang() -> Lang {
             }
         }
     }
-    match std::env::var("LANG") {
-        Ok(v) if v.to_lowercase().starts_with("ja") => Lang::Ja,
-        Ok(_) => Lang::En,
-        Err(_) => Lang::Ja,
+    if locale_is_ja() {
+        Lang::Ja
+    } else {
+        Lang::En
+    }
+}
+
+/// Locale language from LC_ALL / LC_MESSAGES / LANG, in that
+/// order. Unset or non-Japanese means English: sgit starts in
+/// English unless the environment says Japanese.
+pub fn locale_is_ja() -> bool {
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(v) = std::env::var(name) {
+            if !v.trim().is_empty() {
+                return v.to_ascii_lowercase().starts_with("ja");
+            }
+        }
+    }
+    false
+}
+
+/// Existing setup choices, if a config file has them. Used so
+/// `setup --yes` and the dialog defaults keep what the user
+/// already chose instead of resetting to defaults.
+pub fn existing_setup() -> (Option<Lang>, Option<ColorMode>, Option<bool>) {
+    let Some(path) = config_path() else {
+        return (None, None, None);
+    };
+    match std::fs::read_to_string(path) {
+        Ok(content) => (
+            parse_lang(&content),
+            parse_color(&content),
+            parse_auto_update(&content),
+        ),
+        Err(_) => (None, None, None),
     }
 }
 

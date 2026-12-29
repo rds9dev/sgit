@@ -36,6 +36,8 @@ struct Opts {
     body: Option<String>,
     description: Option<String>,
     lang: Option<Lang>,
+    message_file: Option<String>,
+    ref_name: Option<String>,
     count: usize,
     count_set: bool,
 }
@@ -49,6 +51,9 @@ struct Ctx {
     /// success output can leave a trace of the override.
     allow_used: Cell<bool>,
     allow_bypassed: Cell<usize>,
+    /// Last suppressed count already reported on stderr, so a
+    /// command that scans several times reports it once.
+    suppressed_printed: Cell<usize>,
 }
 
 impl Ctx {
@@ -98,7 +103,8 @@ impl Ctx {
     }
     fn print_suppressed(&self) {
         let n = scan::suppressed_count();
-        if n > 0 {
+        if n > self.suppressed_printed.get() {
+            self.suppressed_printed.set(n);
             eprintln!(
                 "{}: {n}",
                 out::yellow(self.color, self.t("sgitignore_suppressed"))
@@ -196,9 +202,10 @@ impl Ctx {
     }
     fn allow_json(&self) -> String {
         format!(
-            "\"allow_secrets\":{},\"secret_findings_bypassed\":{}",
+            "\"allow_secrets\":{},\"secret_findings_bypassed\":{},\"sgitignore_suppressed\":{}",
             self.opts.allow_secrets,
-            self.allow_bypassed.get()
+            self.allow_bypassed.get(),
+            scan::suppressed_count()
         )
     }
     fn scan_error(&self, e: &str) -> ExitCode {
@@ -207,6 +214,7 @@ impl Ctx {
                 file: "(diff)".to_string(),
                 line: None,
                 kind: "scan_too_large",
+                is_path: false,
             }]);
         }
         if e == git::HEAD_CHANGED {
@@ -288,6 +296,16 @@ impl Ctx {
         line.trim().to_string()
     }
     fn scan_message(&self, label: &str, text: &str) -> Result<(), ExitCode> {
+        // Message/name checks use the index snapshot's rules,
+        // the same rules the staged check will use. Outside a
+        // repository (init description/name) there are no rules.
+        if git::root_is_set() {
+            if let Err(e) = git::load_sgitignore_index() {
+                return Err(self.scan_error(&e));
+            }
+        } else {
+            scan::set_sgitignore(None);
+        }
         let findings = scan::scan_text(text, label);
         if findings.is_empty() {
             Ok(())
@@ -355,6 +373,8 @@ fn parse_args(args: &[String]) -> Result<(String, Vec<String>, Opts), String> {
             "--help" | "-h" => opts.help = true,
             "--version" | "-V" => opts.version = true,
             "-m" | "--message" => opts.message = Some(value(&mut i)?),
+            "--message-file" => opts.message_file = Some(value(&mut i)?),
+            "--ref" => opts.ref_name = Some(value(&mut i)?),
             "--title" => opts.title = Some(value(&mut i)?),
             "--body" => opts.body = Some(value(&mut i)?),
             "--description" => opts.description = Some(value(&mut i)?),
@@ -409,7 +429,17 @@ fn validate(ctx: &Ctx, positional: &[String]) -> Result<(), ExitCode> {
         ),
         "pr" | "issue" => (1, &["allow-secrets", "title", "body", "message"]),
         "setting" | "settings" | "config" => (2, &[]),
-        "scan" => (1, &["allow-secrets", "staged", "worktree", "history"]),
+        "scan" => (
+            1,
+            &[
+                "allow-secrets",
+                "staged",
+                "worktree",
+                "history",
+                "message-file",
+                "ref",
+            ],
+        ),
         "hook" | "hooks" => (1, &[]),
         "doctor" => (0, &[]),
         "setup" => (0, &[]),
@@ -439,6 +469,8 @@ fn validate(ctx: &Ctx, positional: &[String]) -> Result<(), ExitCode> {
         ("oneline", o.oneline),
         ("graph", o.graph),
         ("include-untracked", o.untracked),
+        ("message-file", o.message_file.is_some()),
+        ("ref", o.ref_name.is_some()),
     ];
     for (name, is_used) in used {
         if *is_used && !allow.contains(name) {
@@ -487,7 +519,7 @@ sgit - gitをもっと分かりやすく。秘密情報の誤pushも止めます
   sgit pr [list|create]   Pull Request
   sgit issue [list|create] Issue
   sgit scan [--staged|--worktree|--history|<範囲>] 秘密情報チェックだけ実行（既定はステージ済み）
-  sgit hook install|uninstall|status  git直接利用にもチェックを入れる
+  sgit hook install|uninstall|status  git直接利用にもチェックを入れる（pre-commit/commit-msg/pre-push）
   sgit doctor             環境・設定の診断
   sgit update [--check]   最新版へアップデート
   sgit setting [lang ja|en|color auto|always|never|auto-update on|off] 設定
@@ -502,7 +534,7 @@ sgit - gitをもっと分かりやすく。秘密情報の誤pushも止めます
   --dry-run        goの予行演習（何も変更しない）
   --lang ja|en     表示言語
 
-秘密情報チェックは、ステージ済みの変更だけでなく、push待ちの全コミット（追加行・ファイル名・コミットメッセージ・作者情報）とブランチ名に対して行います。push先は全部ls-remoteで確認し、どれか食い違えば全履歴をチェックします。タグはpushしません。ランダムな高エントロピー文字列も検出します。分割・符号化された秘密は検出できません。誤検出は .sgitignore（path:<glob>）で除外でき、除外件数は表示されます。
+秘密情報チェックは、ステージ済みの変更だけでなく、push待ちの全コミット（追加行・ファイル名・コミットメッセージ・作者情報）とブランチ名に対して行います。push先は全部ls-remoteで確認し、どれか食い違えば全履歴をチェックします。タグはpushしません。ランダムな高エントロピー文字列も検出します。分割・符号化された秘密は検出できません。誤検出は .sgitignore（path:<glob>、ステージ/コミット済みのものだけ有効）で除外でき、除外件数は表示されます。
 "
         .to_string(),
         Lang::En => "\
@@ -524,7 +556,7 @@ Usage:
   sgit pr [list|create]   pull requests
   sgit issue [list|create] issues
   sgit scan [--staged|--worktree|--history|<range>] run only the secret check (staged by default)
-  sgit hook install|uninstall|status  check plain git commit/push too
+  sgit hook install|uninstall|status  check plain git commit/push too (pre-commit/commit-msg/pre-push)
   sgit doctor             diagnose environment and settings
   sgit update [--check]   update to the latest release
   sgit setting [lang ja|en|color auto|always|never|auto-update on|off] settings
@@ -539,7 +571,7 @@ Common options:
   --dry-run        rehearse `go` without changing anything
   --lang ja|en     display language
 
-The secret check covers staged changes, every unpushed commit (added lines, file names, commit messages and author identity) and the branch name. Every push destination is verified with ls-remote; on any mismatch the whole history is scanned. Tags are never pushed. Random high-entropy strings are flagged too. Split or encoded secrets cannot be detected. False positives can be excluded via .sgitignore (path:<glob>); suppressions are counted and reported.
+The secret check covers staged changes, every unpushed commit (added lines, file names, commit messages and author identity) and the branch name. Every push destination is verified with ls-remote; on any mismatch the whole history is scanned. Tags are never pushed. Random high-entropy strings are flagged too. Split or encoded secrets cannot be detected. False positives can be excluded via .sgitignore (path:<glob>; only the staged/committed copy applies); suppressions are counted and reported.
 "
         .to_string(),
     }
@@ -553,6 +585,7 @@ fn masked_json_list(items: &[String]) -> String {
 
 fn staged_findings(ctx: &Ctx) -> Result<Vec<Finding>, ExitCode> {
     let run = || -> Result<Vec<Finding>, String> {
+        git::load_sgitignore_index()?;
         let mut findings = scan::scan_file_names(&git::staged_files()?, "secret_file");
         findings.extend(scan::scan_file_names(&git::tracked_files()?, "tracked_secret"));
         findings.extend(scan::scan_diff(&git::staged_diff()?));
@@ -577,19 +610,9 @@ fn cmd_status(ctx: &Ctx) -> ExitCode {
         Ok(v) => v,
         Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
     };
-    let (ahead, behind) = match git::ahead_behind() {
+    let (ahead, behind) = match git::ahead_behind_for(&branch) {
         Ok(v) => v,
         Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
-    };
-    // Without an upstream, ahead/behind is unknown; fall back to the
-    // local remote-tracking estimate for display.
-    let ahead = if ahead == 0 {
-        match git::unpushed_commits_local() {
-            Ok(v) => v.len(),
-            Err(_) => ahead,
-        }
-    } else {
-        ahead
     };
     let tracked = match git::tracked_files() {
         Ok(v) => v,
@@ -610,6 +633,9 @@ fn cmd_status(ctx: &Ctx) -> ExitCode {
         .filter(|e| e.index == '?')
         .map(|e| e.path.clone())
         .collect();
+    if let Err(e) = git::load_sgitignore_index() {
+        return ctx.scan_error(&e);
+    }
     let tracked_secrets = scan::scan_file_names(&tracked, "tracked_secret");
     let conflicted = match git::unmerged_files() {
         Ok(v) => v,
@@ -618,7 +644,7 @@ fn cmd_status(ctx: &Ctx) -> ExitCode {
     let detached = branch.is_empty();
     if ctx.opts.json {
         println!(
-            "{{\"ok\":true,\"command\":\"status\",\"branch\":{},\"detached\":{},\"ahead\":{},\"behind\":{},\"staged\":{},\"unstaged\":{},\"untracked\":{},\"conflicted\":{},\"tracked_secrets\":{}}}",
+            "{{\"ok\":true,\"command\":\"status\",\"branch\":{},\"detached\":{},\"ahead\":{},\"behind\":{},\"staged\":{},\"unstaged\":{},\"untracked\":{},\"conflicted\":{},\"tracked_secrets\":{},\"sgitignore_suppressed\":{}}}",
             out::json_str(&out::clean(&branch)),
             detached,
             ahead,
@@ -628,6 +654,7 @@ fn cmd_status(ctx: &Ctx) -> ExitCode {
             masked_json_list(&untracked),
             masked_json_list(&conflicted),
             masked_json_list(&tracked_secrets.iter().map(|f| f.file.clone()).collect::<Vec<_>>()),
+            scan::suppressed_count(),
         );
         return ExitCode::SUCCESS;
     }
@@ -676,6 +703,7 @@ fn cmd_status(ctx: &Ctx) -> ExitCode {
         println!("\n{}", out::red(ctx.color, ctx.t("tracked_secret")));
         ctx.print_findings(&tracked_secrets);
     }
+    ctx.print_suppressed();
     ExitCode::SUCCESS
 }
 
@@ -732,10 +760,11 @@ fn cmd_add(ctx: &Ctx, paths: &[String]) -> ExitCode {
     let blocked = !findings.is_empty();
     if ctx.opts.json {
         println!(
-            "{{\"ok\":true,\"command\":\"add\",\"staged\":{},\"blocked\":{},\"findings\":{}}}",
+            "{{\"ok\":true,\"command\":\"add\",\"staged\":{},\"blocked\":{},\"findings\":{},\"sgitignore_suppressed\":{}}}",
             masked_json_list(&staged),
             blocked,
-            ctx.findings_json(&findings)
+            ctx.findings_json(&findings),
+            scan::suppressed_count()
         );
     } else {
         println!(
@@ -759,6 +788,7 @@ fn cmd_add(ctx: &Ctx, paths: &[String]) -> ExitCode {
                 println!("{hint}");
             }
         }
+        ctx.print_suppressed();
     }
     ExitCode::SUCCESS
 }
@@ -931,6 +961,7 @@ fn cmd_commit(ctx: &Ctx) -> ExitCode {
                     out::green(ctx.color, ctx.t("committed")),
                     out::clean(&message)
                 );
+                ctx.print_suppressed();
             }
             ExitCode::SUCCESS
         }
@@ -981,6 +1012,7 @@ fn cmd_push(ctx: &Ctx) -> ExitCode {
                     println!("{hint}");
                 }
             }
+            ctx.print_suppressed();
         }
         return ExitCode::SUCCESS;
     }
@@ -1008,6 +1040,7 @@ fn cmd_push(ctx: &Ctx) -> ExitCode {
                 );
             } else {
                 println!("{}", out::green(ctx.color, ctx.t("pushed")));
+                ctx.print_suppressed();
             }
             ExitCode::SUCCESS
         }
@@ -1215,12 +1248,27 @@ fn branch_result(ctx: &Ctx, name: &str, created: bool, deleted: bool) -> ExitCod
             out::clean(name)
         );
     }
+    if !ctx.opts.json {
+        ctx.print_suppressed();
+    }
     ExitCode::SUCCESS
 }
 
 fn cmd_branch(ctx: &Ctx, args: &[String]) -> ExitCode {
     if let Err(code) = ctx.require_repo() {
         return code;
+    }
+    // `branch delete` with no name is a usage error, never a
+    // branch literally named "delete" (use branch create --
+    // delete for that). Same for switch/create and bare -d.
+    if args.len() == 1
+        && matches!(args[0].as_str(), "switch" | "create" | "delete")
+        && !ctx.opts.delete
+    {
+        return ctx.usage("branch switch|create|delete <name>");
+    }
+    if args.is_empty() && ctx.opts.delete {
+        return ctx.usage("branch -d <name>");
     }
     let (action, name): (&str, Option<&str>) = match args.len() {
         0 => ("list", None),
@@ -1366,6 +1414,7 @@ fn go_finish(
                     );
                 }
                 println!("{}", out::green(ctx.color, ctx.t("pushed")));
+                ctx.print_suppressed();
             }
             ExitCode::SUCCESS
         }
@@ -1404,6 +1453,7 @@ fn go_finish(
                         }
                     )
                 );
+                ctx.print_suppressed();
             }
             ExitCode::from(4)
         }
@@ -1443,6 +1493,9 @@ fn cmd_go(ctx: &Ctx) -> ExitCode {
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && !ctx.opts.json;
 
     if ctx.opts.dry_run {
+        if let Err(e) = git::load_sgitignore_index() {
+            return ctx.scan_error(&e);
+        }
         let files: Vec<String> = entries
             .iter()
             .filter(|e| e.worktree != 'D' && e.index != 'D')
@@ -1518,6 +1571,7 @@ fn cmd_go(ctx: &Ctx) -> ExitCode {
                     println!("{hint}");
                 }
             }
+            ctx.print_suppressed();
         }
         if blocked {
             return ExitCode::from(3);
@@ -1529,7 +1583,8 @@ fn cmd_go(ctx: &Ctx) -> ExitCode {
         if !has_head {
             if ctx.opts.json {
                 println!(
-                    "{{\"ok\":true,\"command\":\"go\",\"action\":\"none\",\"blocked\":false,\"error_code\":null}}"
+                    "{{\"ok\":true,\"command\":\"go\",\"action\":\"none\",\"blocked\":false,\"error_code\":null,{}}}",
+                    ctx.allow_json()
                 );
             } else {
                 println!("{}", out::green(ctx.color, ctx.t("no_changes")));
@@ -1549,14 +1604,16 @@ fn cmd_go(ctx: &Ctx) -> ExitCode {
         if plan.commits.is_empty() {
             if ctx.opts.json {
                 println!(
-                    "{{\"ok\":true,\"command\":\"go\",\"action\":\"none\",\"blocked\":false,\"ahead\":0,\"behind\":{},\"error_code\":null}}",
-                    behind
+                    "{{\"ok\":true,\"command\":\"go\",\"action\":\"none\",\"blocked\":false,\"ahead\":0,\"behind\":{},\"error_code\":null,{}}}",
+                    behind,
+                    ctx.allow_json()
                 );
             } else {
                 println!("{}", out::green(ctx.color, ctx.t("no_changes")));
                 if behind > 0 {
                     println!("{}", ctx.t("behind_hint"));
                 }
+                ctx.print_suppressed();
             }
             return ExitCode::SUCCESS;
         }
@@ -1923,6 +1980,7 @@ fn cmd_init(ctx: &Ctx, args: &[String]) -> ExitCode {
         if pushed {
             println!("{}", out::green(ctx.color, ctx.t("pushed")));
         }
+        ctx.print_suppressed();
     }
     ExitCode::SUCCESS
 }
@@ -2000,6 +2058,7 @@ fn cmd_pr_issue(ctx: &Ctx, kind: &str, args: &[String]) -> ExitCode {
                         );
                     } else {
                         print!("{}", out::clean(&text));
+                        ctx.print_suppressed();
                     }
                     ExitCode::SUCCESS
                 }
@@ -2011,28 +2070,38 @@ fn cmd_pr_issue(ctx: &Ctx, kind: &str, args: &[String]) -> ExitCode {
 }
 
 fn cmd_setup(ctx: &Ctx) -> ExitCode {
+    // --yes (and --json) never start the dialog, even on a TTY.
     let interactive = !ctx.opts.json
+        && !ctx.opts.yes
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
     if !interactive {
         if !ctx.opts.yes {
             return ctx.fail_code(2, "confirmation_required", ctx.t("setup_need_terminal"));
         }
-        // Defaults: English unless --lang said otherwise.
-        let lang = ctx.opts.lang.unwrap_or(Lang::En);
-        return match config::save_setup(lang, config::ColorMode::Auto, false) {
+        // Keep existing choices; only fill in what is missing.
+        // Language: --lang wins, then existing, then English.
+        let (existing_lang, existing_color, existing_auto) = config::existing_setup();
+        let lang = ctx.opts.lang.or(existing_lang).unwrap_or(Lang::En);
+        let color = existing_color.unwrap_or(config::ColorMode::Auto);
+        let auto_update = existing_auto.unwrap_or(false);
+        return match config::save_setup(lang, color, auto_update) {
             Ok(path) => {
                 if ctx.opts.json {
                     println!(
-                        "{{\"ok\":true,\"command\":\"setup\",\"lang\":{},\"color\":\"auto\",\"auto_update\":false,\"path\":{}}}",
+                        "{{\"ok\":true,\"command\":\"setup\",\"lang\":{},\"color\":{},\"auto_update\":{},\"path\":{}}}",
                         out::json_str(lang.code()),
+                        out::json_str(color.code()),
+                        auto_update,
                         out::json_str(&out::clean(&path.to_string_lossy()))
                     );
                 } else {
                     println!(
-                        "{}: lang={} color=auto auto_update=off ({})",
+                        "{}: lang={} color={} auto_update={} ({})",
                         out::green(ctx.color, ctx.t("setup_done_msg")),
                         lang.code(),
+                        color.code(),
+                        if auto_update { "on" } else { "off" },
                         out::clean(&path.to_string_lossy())
                     );
                 }
@@ -2041,7 +2110,7 @@ fn cmd_setup(ctx: &Ctx) -> ExitCode {
             Err(e) => ctx.fail_code(1, "config_failed", &e),
         };
     }
-    match extra::run_setup_dialog() {
+    match extra::run_setup_dialog_lang(ctx.opts.lang) {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => ctx.fail_code(1, "config_failed", &e),
     }
@@ -2149,12 +2218,14 @@ fn cmd_stash(ctx: &Ctx, args: &[String]) -> ExitCode {
                     }
                     if ctx.opts.json {
                         println!(
-                            "{{\"ok\":true,\"command\":\"stash\",\"action\":\"push\",\"output\":{}}}",
-                            out::json_str(&out::clean(text.trim()))
+                            "{{\"ok\":true,\"command\":\"stash\",\"action\":\"push\",\"output\":{},\"sgitignore_suppressed\":{}}}",
+                            out::json_str(&out::clean(text.trim())),
+                            scan::suppressed_count()
                         );
                     } else {
                         print!("{}", out::clean(&text));
                         println!("{}", out::green(ctx.color, ctx.t("stash_saved")));
+                        ctx.print_suppressed();
                     }
                     ExitCode::SUCCESS
                 }
@@ -2379,13 +2450,12 @@ fn scan_report(ctx: &Ctx, mode: &str, findings: Vec<Finding>) -> ExitCode {
     let blocked = !findings.is_empty() && !ctx.opts.allow_secrets;
     if ctx.opts.json {
         println!(
-            "{{\"ok\":{},\"command\":\"scan\",\"mode\":{},\"blocked\":{},\"error_code\":{},\"findings\":{},\"sgitignore_suppressed\":{},\"exit_code\":{}, {}}}",
+            "{{\"ok\":{},\"command\":\"scan\",\"mode\":{},\"blocked\":{},\"error_code\":{},\"findings\":{},\"exit_code\":{}, {}}}",
             !blocked,
             out::json_str(mode),
             blocked,
             if blocked { "\"secret_blocked\"" } else { "null" },
             ctx.findings_json(&findings),
-            scan::suppressed_count(),
             if blocked { 3 } else { 0 },
             ctx.allow_json()
         );
@@ -2395,6 +2465,7 @@ fn scan_report(ctx: &Ctx, mode: &str, findings: Vec<Finding>) -> ExitCode {
     } else {
         eprintln!("{}", out::red(ctx.color, ctx.t("secret_blocked")));
         ctx.print_findings(&findings);
+        ctx.print_suppressed();
         for hint in ctx.blocked_hints(&findings) {
             eprintln!("{hint}");
         }
@@ -2411,13 +2482,102 @@ fn cmd_scan(ctx: &Ctx, args: &[String]) -> ExitCode {
         Ok(r) => r,
         Err(code) => return code,
     };
-    let modes = ctx.opts.staged as u8 + ctx.opts.worktree as u8 + ctx.opts.history as u8;
+    let modes = ctx.opts.staged as u8
+        + ctx.opts.worktree as u8
+        + ctx.opts.history as u8
+        + ctx.opts.message_file.is_some() as u8;
     if modes > 1 || (modes == 1 && !args.is_empty()) {
-        return ctx.usage("scan [--staged|--worktree|--history|<rev-range>]");
+        return ctx.usage(
+            "scan [--staged|--worktree|--history|--message-file <file>|<rev-range>] [--ref <ref>]",
+        );
+    }
+    if ctx.opts.ref_name.is_some() && args.is_empty() {
+        return ctx.usage("scan <rev-range> --ref <ref>");
+    }
+    // commit-msg hook mode: scan the message file (comment
+    // lines and the scissors cut removed, like git does) plus
+    // the author/committer identity that will be published.
+    if let Some(path) = &ctx.opts.message_file {
+        if let Err(e) = git::load_sgitignore_index() {
+            return ctx.scan_error(&e);
+        }
+        let raw = match std::fs::read(path) {
+            Ok(v) if v.len() <= 1_000_000 => String::from_utf8_lossy(&v).to_string(),
+            Ok(_) => {
+                return ctx.blocked(&[Finding {
+                    file: "(commit message)".to_string(),
+                    line: None,
+                    kind: "scan_too_large",
+                    is_path: false,
+                }])
+            }
+            Err(e) => {
+                return ctx.fail_code(
+                    1,
+                    "scan_failed",
+                    &format!("{}: {e}", ctx.t("scan_failed")),
+                )
+            }
+        };
+        let comment_char = git::config_get("core.commentChar")
+            .ok()
+            .flatten()
+            .filter(|v| v.len() == 1)
+            .unwrap_or_else(|| "#".to_string());
+        let mut message = String::new();
+        for line in raw.lines() {
+            if line.starts_with(&format!("{comment_char} ------------------------ >8")) {
+                break;
+            }
+            if line.starts_with(comment_char.as_str()) {
+                continue;
+            }
+            message.push_str(line);
+            message.push('\n');
+        }
+        let mut findings = scan::scan_text(&message, "(commit message)");
+        let mut identity: Vec<String> = Vec::new();
+        for name in [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+        ] {
+            if let Ok(v) = std::env::var(name) {
+                if !v.trim().is_empty() {
+                    identity.push(v);
+                }
+            }
+        }
+        if identity.is_empty() {
+            for key in ["user.name", "user.email"] {
+                if let Ok(Some(v)) = git::config_get(key) {
+                    identity.push(v);
+                }
+            }
+        }
+        findings.extend(scan::scan_text(&identity.join("\n"), "(author)"));
+        return scan_report(ctx, "message", findings);
     }
     if let Some(spec) = args.first() {
         return match git::scan_range(spec) {
-            Ok(findings) => scan_report(ctx, "range", findings),
+            Ok(mut findings) => {
+                // pre-push hook: the ref name itself is published
+                // too (branch/tag names), scan it like sgit push.
+                if let Some(ref_name) = &ctx.opts.ref_name {
+                    let short = ref_name
+                        .strip_prefix("refs/heads/")
+                        .map(|n| (n, "(branch name)"))
+                        .or_else(|| {
+                            ref_name
+                                .strip_prefix("refs/tags/")
+                                .map(|n| (n, "(tag name)"))
+                        })
+                        .unwrap_or((ref_name.as_str(), "(ref name)"));
+                    findings.extend(scan::scan_text(short.0, short.1));
+                }
+                scan_report(ctx, "range", findings)
+            }
             Err(e) => ctx.scan_error(&e),
         };
     }
@@ -2428,6 +2588,9 @@ fn cmd_scan(ctx: &Ctx, args: &[String]) -> ExitCode {
         };
     }
     if ctx.opts.worktree {
+        if let Err(e) = git::load_sgitignore_index() {
+            return ctx.scan_error(&e);
+        }
         let entries = match git::status_entries() {
             Ok(v) => v,
             Err(e) => {
@@ -2455,6 +2618,7 @@ fn cmd_scan(ctx: &Ctx, args: &[String]) -> ExitCode {
 }
 
 const HOOK_MARKER: &str = "# sgit-managed hook";
+const HOOK_KINDS: [&str; 3] = ["pre-commit", "commit-msg", "pre-push"];
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -2475,24 +2639,64 @@ fn hook_script(kind: &str) -> String {
             shell_quote(&exe)
         )
     };
-    if kind == "pre-commit" {
-        format!("#!/bin/sh\n{HOOK_MARKER}\n{run}\n")
-            .replace("\"$@\"", "scan --staged")
-    } else {
-        // git feeds "<local-ref> <local-sha> <remote-ref> <remote-sha>"
-        // lines on stdin. Scan exactly what each ref update sends.
-        format!(
-            "#!/bin/sh\n{HOOK_MARKER}\nstatus=0\nwhile read -r local_ref local_sha remote_ref remote_sha; do\n  case \"$local_sha\" in *[!0]*|'') ;; *) continue ;; esac\n  if [ -z \"$remote_sha\" ] || ! printf '%s' \"$remote_sha\" | grep -q '[^0]'; then\n    range=\"$local_sha\"\n  else\n    range=\"$remote_sha..$local_sha\"\n  fi\n  {run} || status=1\ndone\nexit $status\n"
-        )
-        .replace("\"$@\"", "scan \"$range\"")
+    let header = format!("#!/bin/sh\n{HOOK_MARKER}\n# sgit-hook-version: 2\n");
+    match kind {
+        "pre-commit" => format!("{header}{run}\n").replace("\"$@\"", "scan --staged"),
+        "commit-msg" => {
+            format!("{header}{run}\n").replace("\"$@\"", "scan --message-file \"$1\"")
+        }
+        _ => {
+            // git feeds "<local-ref> <local-sha> <remote-ref>
+            // <remote-sha>" lines on stdin. Scan exactly what
+            // each ref update sends, plus the ref name itself.
+            // Deletions (all-zero local sha) send nothing.
+            format!(
+                "{header}status=0\nwhile read -r local_ref local_sha remote_ref remote_sha; do\n  case \"$local_sha\" in *[!0]*|'') ;; *) continue ;; esac\n  if [ -z \"$remote_sha\" ] || ! printf '%s' \"$remote_sha\" | grep -q '[^0]'; then\n    range=\"$local_sha\"\n  else\n    range=\"$remote_sha..$local_sha\"\n  fi\n  {run} || status=1\ndone\nexit $status\n"
+            )
+            .replace("\"$@\"", "scan \"$range\" --ref \"$local_ref\"")
+        }
+    }
+}
+
+/// A hook is sgit's only when it carries the exact generated
+/// header (shebang + marker + version line), or the legacy
+/// header plus a known generated scan line. A foreign hook
+/// that merely mentions the marker somewhere is foreign.
+fn is_sgit_hook(body: &str) -> bool {
+    let mut lines = body.lines();
+    if lines.next() != Some("#!/bin/sh") || lines.next() != Some(HOOK_MARKER) {
+        return false;
+    }
+    match lines.next() {
+        Some(line) if line.starts_with("# sgit-hook-version:") => true,
+        // Legacy hooks (pre-version-line): generated body only.
+        _ => {
+            body.contains("scan --staged")
+                || body.contains("scan \"$range\"")
+                || body.contains("scan --message-file")
+        }
     }
 }
 
 fn hook_state(path: &std::path::Path) -> &'static str {
-    match std::fs::read_to_string(path) {
-        Ok(body) if body.contains(HOOK_MARKER) => "sgit",
-        Ok(_) => "foreign",
-        Err(_) => "none",
+    // lstat first: symlinks, directories and special files are
+    // foreign and are never read (a FIFO would block) or
+    // removed. Any read failure other than "missing" is also
+    // foreign, so install/uninstall can never clobber it.
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "none",
+        Err(_) => return "foreign",
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return "foreign";
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(body) if is_sgit_hook(&body) => "sgit",
+            _ => "foreign",
+        },
+        Err(_) => "foreign",
     }
 }
 
@@ -2526,14 +2730,11 @@ fn cmd_hook(ctx: &Ctx, args: &[String]) -> ExitCode {
             ),
         );
     }
-    let kinds = ["pre-commit", "pre-push"];
     let mut done: Vec<String> = Vec::new();
     let mut foreign: Vec<String> = Vec::new();
-    let mut states: Vec<String> = Vec::new();
-    for kind in kinds {
+    for kind in HOOK_KINDS {
         let path = dir.join(kind);
         let state = hook_state(&path);
-        states.push(format!("\"{kind}\":\"{state}\""));
         match action {
             "install" => {
                 if state == "foreign" {
@@ -2543,10 +2744,9 @@ fn cmd_hook(ctx: &Ctx, args: &[String]) -> ExitCode {
                 if let Err(e) = std::fs::create_dir_all(&dir) {
                     return ctx.fail_code(1, "hook_failed", &e.to_string());
                 }
-                if std::fs::symlink_metadata(&path)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
+                // Re-check right before writing: never write
+                // through a symlink that appeared meanwhile.
+                if hook_state(&path) == "foreign" {
                     foreign.push(kind.to_string());
                     continue;
                 }
@@ -2576,6 +2776,11 @@ fn cmd_hook(ctx: &Ctx, args: &[String]) -> ExitCode {
             _ => {}
         }
     }
+    // Report the state after the operation, not before it.
+    let states: Vec<String> = HOOK_KINDS
+        .iter()
+        .map(|kind| format!("\"{kind}\":\"{}\"", hook_state(&dir.join(kind))))
+        .collect();
     let ok = foreign.is_empty();
     if ctx.opts.json {
         println!(
@@ -2598,8 +2803,7 @@ fn cmd_hook(ctx: &Ctx, args: &[String]) -> ExitCode {
             }
             "uninstall" => println!("{}", ctx.t("hook_none")),
             _ => {
-                for (kind, state) in kinds.iter().zip(states.iter()) {
-                    let _ = state;
+                for kind in HOOK_KINDS {
                     println!("{kind}: {}", hook_state(&dir.join(kind)));
                 }
             }
@@ -2692,10 +2896,14 @@ fn cmd_doctor(ctx: &Ctx) -> ExitCode {
                 } else {
                     std::path::Path::new(&root).join(path)
                 };
-                for kind in ["pre-commit", "pre-push"] {
+                for kind in HOOK_KINDS {
                     let state = hook_state(&dir.join(kind));
                     add(
-                        if kind == "pre-commit" { "hook pre-commit" } else { "hook pre-push" },
+                        match kind {
+                            "pre-commit" => "hook pre-commit",
+                            "commit-msg" => "hook commit-msg",
+                            _ => "hook pre-push",
+                        },
                         match state {
                             "sgit" => "ok",
                             "foreign" => "warn",
@@ -2710,15 +2918,58 @@ fn cmd_doctor(ctx: &Ctx) -> ExitCode {
                 }
             }
             {
-                let (rules, invalid) = scan::load_sgitignore(&root);
-                if invalid > 0 {
-                    add(
-                        ".sgitignore",
-                        "warn",
-                        format!("{rules} rules, {invalid} invalid lines (ignored, fail closed)"),
-                    );
-                } else if rules > 0 {
-                    add(".sgitignore", "ok", format!("{rules} rules"));
+                // Rules come from the index snapshot. A
+                // working-tree .sgitignore that is not staged
+                // does nothing; say so instead of staying silent.
+                let worktree_path = std::path::Path::new(&root).join(".sgitignore");
+                let worktree = std::fs::read_to_string(&worktree_path).ok();
+                match git::load_sgitignore_index() {
+                    Ok(state) if !state.present => {
+                        if worktree.is_some() {
+                            add(
+                                ".sgitignore",
+                                "warn",
+                                "present in working tree but not staged/tracked: ignored (stage it to apply)".to_string(),
+                            );
+                        } else {
+                            add(".sgitignore", "ok", "none".to_string());
+                        }
+                    }
+                    Ok(state) => {
+                        let differs = match (&worktree, &state.content) {
+                            (Some(w), Some(c)) => w != c,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if state.invalid > 0 {
+                            add(
+                                ".sgitignore",
+                                "warn",
+                                format!(
+                                    "{} rules, {} invalid lines (ignored, fail closed){}",
+                                    state.rules,
+                                    state.invalid,
+                                    if differs { "; unstaged changes not applied" } else { "" }
+                                ),
+                            );
+                        } else if differs {
+                            add(
+                                ".sgitignore",
+                                "warn",
+                                format!(
+                                    "{} rules (index); unstaged changes not applied",
+                                    state.rules
+                                ),
+                            );
+                        } else {
+                            add(
+                                ".sgitignore",
+                                "ok",
+                                format!("{} rules (index)", state.rules),
+                            );
+                        }
+                    }
+                    Err(e) => add(".sgitignore", "error", e),
                 }
             }
         }
@@ -2785,6 +3036,9 @@ fn cmd_doctor(ctx: &Ctx) -> ExitCode {
 }
 
 fn cmd_update(ctx: &Ctx, args: &[String]) -> ExitCode {
+    if ctx.opts.check && !args.is_empty() {
+        return ctx.usage("update --check (no version) or update [version]");
+    }
     if ctx.opts.check {
         return match update::latest_tag() {
             Ok(tag) => {
@@ -2795,11 +3049,11 @@ fn cmd_update(ctx: &Ctx, args: &[String]) -> ExitCode {
                     println!(
                         "{{\"ok\":true,\"command\":\"update\",\"check\":true,\"current\":{},\"latest\":{},\"update_available\":{}}}",
                         out::json_str(env!("CARGO_PKG_VERSION")),
-                        out::json_str(&tag),
+                        out::json_str(&out::clean(&tag)),
                         available
                     );
                 } else if available {
-                    println!("{}: {tag} (sgit update)", ctx.t("update_available"));
+                    println!("{}: {} (sgit update)", ctx.t("update_available"), out::clean(&tag));
                 } else {
                     println!("{}: {}", ctx.t("update_current"), env!("CARGO_PKG_VERSION"));
                 }
@@ -2814,7 +3068,7 @@ fn cmd_update(ctx: &Ctx, args: &[String]) -> ExitCode {
                 println!(
                     "{{\"ok\":true,\"command\":\"update\",\"updated\":false,\"current\":{},\"latest\":{}}}",
                     out::json_str(env!("CARGO_PKG_VERSION")),
-                    out::json_str(&latest)
+                    out::json_str(&out::clean(&latest))
                 );
             } else {
                 println!("{}: {}", ctx.t("update_current"), env!("CARGO_PKG_VERSION"));
@@ -2825,11 +3079,16 @@ fn cmd_update(ctx: &Ctx, args: &[String]) -> ExitCode {
             if ctx.opts.json {
                 println!(
                     "{{\"ok\":true,\"command\":\"update\",\"updated\":true,\"from\":{},\"to\":{}}}",
-                    out::json_str(&from),
-                    out::json_str(&to)
+                    out::json_str(&out::clean(&from)),
+                    out::json_str(&out::clean(&to))
                 );
             } else {
-                println!("{}: {from} -> {to}", out::green(ctx.color, ctx.t("update_done")));
+                println!(
+                    "{}: {} -> {}",
+                    out::green(ctx.color, ctx.t("update_done")),
+                    out::clean(&from),
+                    out::clean(&to)
+                );
             }
             ExitCode::SUCCESS
         }
@@ -2926,7 +3185,9 @@ fn main() -> ExitCode {
         command: command.clone(),
         allow_used: Cell::new(false),
         allow_bypassed: Cell::new(0),
+        suppressed_printed: Cell::new(0),
     };
+    scan::reset_suppressed();
 
     if ctx.opts.version || command == "version" {
         if let Err(code) = validate(&ctx, &positional) {
@@ -2973,7 +3234,8 @@ fn main() -> ExitCode {
                 None => ctx.usage(&format!("help: unknown command {topic}")),
             };
         }
-        if ctx.opts.json && command == "help" {
+        if ctx.opts.json {
+            // --json always means JSON, even for bare help.
             println!(
                 "{{\"ok\":true,\"command\":\"help\",\"help\":{}}}",
                 out::json_str(&help(lang))
@@ -3068,6 +3330,27 @@ mod tests {
     }
 
     #[test]
+    fn hook_signature_recognition() {
+        // Current generated header.
+        assert!(is_sgit_hook(
+            "#!/bin/sh\n# sgit-managed hook\n# sgit-hook-version: 2\nsgit scan --staged\n"
+        ));
+        // Legacy generated hook (no version line).
+        assert!(is_sgit_hook(
+            "#!/bin/sh\n# sgit-managed hook\nsgit scan --staged\n"
+        ));
+        // Foreign hooks merely mentioning the marker.
+        assert!(!is_sgit_hook(
+            "#!/bin/sh\n# sgit-managed hook\necho my-hook\n"
+        ));
+        assert!(!is_sgit_hook(
+            "#!/bin/sh\necho hi # sgit-managed hook\n"
+        ));
+        assert!(!is_sgit_hook("# sgit-managed hook\nsgit scan --staged\n"));
+        assert!(!is_sgit_hook(""));
+    }
+
+    #[test]
     fn public_and_private_together_is_usage_error() {
         let (command, positional, opts) =
             parse_args(&["init".into(), "--public".into(), "--private".into()]).unwrap();
@@ -3078,6 +3361,7 @@ mod tests {
             command,
             allow_used: Cell::new(false),
             allow_bypassed: Cell::new(0),
+            suppressed_printed: Cell::new(0),
         };
         assert!(validate(&ctx, &positional).is_err());
     }

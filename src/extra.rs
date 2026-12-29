@@ -15,6 +15,7 @@ const OPTIONS: &[&str] = &[
     "--history", "--check", "--public", "--private", "--push", "--oneline",
     "--graph", "--include-untracked", "--help", "--version", "--lang",
     "--message", "--title", "--body", "--description", "--count",
+    "--message-file", "--ref",
 ];
 
 fn ask(prompt: &str) -> String {
@@ -29,26 +30,54 @@ fn ask(prompt: &str) -> String {
 /// chosen language. Color samples are shown in color (unless
 /// NO_COLOR) so the choice is visible, not abstract.
 pub fn run_setup_dialog() -> Result<(Lang, ColorMode, bool, PathBuf), String> {
+    run_setup_dialog_lang(None)
+}
+
+/// Setup dialog. `preset_lang` (from --lang) skips the language
+/// question. Defaults follow the existing config when there is
+/// one, so re-running setup does not reset choices by accident.
+pub fn run_setup_dialog_lang(
+    preset_lang: Option<Lang>,
+) -> Result<(Lang, ColorMode, bool, PathBuf), String> {
+    let (existing_lang, existing_color, existing_auto) = config::existing_setup();
     let sample_color = std::env::var_os("NO_COLOR").is_none();
-    eprintln!(
-        "{}",
-        out::bold(sample_color, "Welcome to sgit! Let's set up a few things.")
-    );
-    eprintln!("  {} English", out::cyan(sample_color, "[1]"));
-    eprintln!("  {} Japanese / 日本語", out::cyan(sample_color, "[2]"));
-    let default_ja = std::env::var("LANG")
-        .map(|v| v.to_ascii_lowercase().starts_with("ja"))
-        .unwrap_or(false);
-    let lang = loop {
-        let answer = ask(&format!(
-            "Language [1/2] (default {}): ",
-            if default_ja { 2 } else { 1 }
-        ));
-        match answer.as_str() {
-            "" => break if default_ja { Lang::Ja } else { Lang::En },
-            "1" | "en" | "english" => break Lang::En,
-            "2" | "ja" | "jp" | "japanese" => break Lang::Ja,
-            _ => eprintln!("Please enter 1 or 2."),
+    let lang = match preset_lang {
+        Some(lang) => {
+            eprintln!(
+                "{}",
+                out::bold(
+                    sample_color,
+                    if lang == Lang::Ja {
+                        "sgitへようこそ！セットアップしましょう。"
+                    } else {
+                        "Welcome to sgit! Let's set up a few things."
+                    }
+                )
+            );
+            lang
+        }
+        None => {
+            eprintln!(
+                "{}",
+                out::bold(sample_color, "Welcome to sgit! Let's set up a few things.")
+            );
+            eprintln!("  {} English", out::cyan(sample_color, "[1]"));
+            eprintln!("  {} Japanese / 日本語", out::cyan(sample_color, "[2]"));
+            let default_ja = existing_lang
+                .map(|l| l == Lang::Ja)
+                .unwrap_or_else(config::locale_is_ja);
+            loop {
+                let answer = ask(&format!(
+                    "Language [1/2] (default {}): ",
+                    if default_ja { 2 } else { 1 }
+                ));
+                match answer.as_str() {
+                    "" => break if default_ja { Lang::Ja } else { Lang::En },
+                    "1" | "en" | "english" => break Lang::En,
+                    "2" | "ja" | "jp" | "japanese" => break Lang::Ja,
+                    _ => eprintln!("Please enter 1 or 2."),
+                }
+            }
         }
     };
     let ja = lang == Lang::Ja;
@@ -78,24 +107,42 @@ pub fn run_setup_dialog() -> Result<(Lang, ColorMode, bool, PathBuf), String> {
         out::cyan(sample_color, "[3]"),
         if ja { "色なし" } else { "never" }
     );
+    let default_color = existing_color.unwrap_or(ColorMode::Auto);
+    let default_color_n = match default_color {
+        ColorMode::Auto => 1,
+        ColorMode::Always => 2,
+        ColorMode::Never => 3,
+    };
     let color = loop {
-        let answer = ask(if ja { "色 [1/2/3] (既定 1): " } else { "Color [1/2/3] (default 1): " });
+        let answer = ask(&format!(
+            "{} [1/2/3] ({} {}): ",
+            if ja { "色" } else { "Color" },
+            if ja { "既定" } else { "default" },
+            default_color_n
+        ));
         match answer.as_str() {
-            "" | "1" | "auto" => break ColorMode::Auto,
+            "" => break default_color,
+            "1" | "auto" => break ColorMode::Auto,
             "2" | "always" => break ColorMode::Always,
             "3" | "never" => break ColorMode::Never,
             _ => eprintln!("{}", if ja { "1〜3で入力してください。" } else { "Please enter 1, 2 or 3." }),
         }
     };
+    let default_auto = existing_auto.unwrap_or(false);
     let auto_update = loop {
-        let answer = ask(if ja {
-            "自動アップデートを有効にしますか？（1日1回、バックグラウンドで確認） [y/N]: "
-        } else {
-            "Enable auto update? (checked in the background, once a day) [y/N]: "
-        })
+        let answer = ask(&format!(
+            "{} [{}]: ",
+            if ja {
+                "自動アップデートを有効にしますか？（1日1回、バックグラウンドで確認）"
+            } else {
+                "Enable auto update? (checked in the background, once a day)"
+            },
+            if default_auto { "Y/n" } else { "y/N" }
+        ))
         .to_ascii_lowercase();
         match answer.as_str() {
-            "" | "n" | "no" => break false,
+            "" => break default_auto,
+            "n" | "no" => break false,
             "y" | "yes" => break true,
             _ => eprintln!("{}", if ja { "y か n で入力してください。" } else { "Please enter y or n." }),
         }
@@ -129,15 +176,32 @@ pub fn completion_script(shell: &str) -> Option<String> {
             r#"# sgit bash completion: save and source this file, e.g.
 #   sgit completion bash > ~/.local/share/bash-completion/completions/sgit
 _sgit() {{
-    local cur prev words cword
-    _init_completion 2>/dev/null || {{ cur="${{COMP_WORDS[COMP_CWORD]}}"; prev="${{COMP_WORDS[COMP_CWORD-1]}}"; }}
+    local cur prev
+    cur="${{COMP_WORDS[COMP_CWORD]}}"
+    prev="${{COMP_WORDS[COMP_CWORD-1]}}"
     local commands="{commands}"
     local options="{options}"
-    if [[ $COMP_CWORD -eq 1 ]]; then
+    # Values for options that take one.
+    case "$prev" in
+        --lang) COMPREPLY=( $(compgen -W "ja en" -- "$cur") ); return ;;
+        -m|--message|--title|--body|--description|-n|--count) return ;;
+    esac
+    # The command is the first non-option word; global options
+    # (and their values) may come before it.
+    local cmd="" i w
+    for (( i=1; i<COMP_CWORD; i++ )); do
+        w="${{COMP_WORDS[i]}}"
+        case "$w" in
+            --lang|-m|--message|--title|--body|--description|-n|--count) i=$((i+1)) ;;
+            -*) ;;
+            *) cmd="$w"; break ;;
+        esac
+    done
+    if [[ -z "$cmd" ]]; then
         COMPREPLY=( $(compgen -W "$commands $options" -- "$cur") )
         return
     fi
-    case "${{COMP_WORDS[1]}}" in
+    case "$cmd" in
         branch) COMPREPLY=( $(compgen -W "list switch create delete" -- "$cur") ) ;;
         hook) COMPREPLY=( $(compgen -W "install uninstall status" -- "$cur") ) ;;
         stash) COMPREPLY=( $(compgen -W "push list pop apply drop show" -- "$cur") ) ;;
@@ -159,12 +223,27 @@ _sgit() {{
     local -a commands options
     commands=({commands})
     options=({options})
-    if (( CURRENT == 2 )); then
+    # Values for options that take one.
+    case $words[CURRENT-1] in
+        --lang) _values 'language' ja en; return ;;
+        -m|--message|--title|--body|--description|-n|--count) return ;;
+    esac
+    # The command is the first non-option word.
+    local cmd="" i w
+    for (( i=2; i<CURRENT; i++ )); do
+        w=$words[i]
+        case $w in
+            --lang|-m|--message|--title|--body|--description|-n|--count) (( i++ )) ;;
+            -*) ;;
+            *) cmd=$w; break ;;
+        esac
+    done
+    if [[ -z $cmd ]]; then
         _describe 'command' commands
         _describe 'option' options
         return
     fi
-    case $words[2] in
+    case $cmd in
         branch) _values 'action' list switch create delete ;;
         hook) _values 'action' install uninstall status ;;
         stash) _values 'action' push list pop apply drop show ;;
@@ -190,6 +269,10 @@ _sgit "$@"
             out.push_str("complete -c sgit -n '__fish_seen_subcommand_from hook' -a 'install uninstall status'\n");
             out.push_str("complete -c sgit -n '__fish_seen_subcommand_from stash' -a 'push list pop apply drop show'\n");
             out.push_str("complete -c sgit -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish powershell cmd'\n");
+            out.push_str("complete -c sgit -n '__fish_seen_subcommand_from setting' -a 'lang color auto-update ja en auto always never on off'\n");
+            out.push_str("complete -c sgit -n '__fish_seen_subcommand_from pr issue' -a 'list create'\n");
+            out.push_str("complete -c sgit -n '__fish_seen_subcommand_from add unstage' -F\n");
+            out.push_str("complete -c sgit -l lang -r -a 'ja en'\n");
             Some(out)
         }
         "powershell" | "pwsh" => Some(format!(
@@ -199,14 +282,32 @@ Register-ArgumentCompleter -CommandName sgit -ScriptBlock {{
     param($wordToComplete, $commandAst, $cursorPosition)
     $commands = @({commands_ps})
     $options = @({options_ps})
-    $words = $commandAst.ToString() -split '\s+'
-    $candidates = if ($words.Count -le 2) {{ $commands + $options }} else {{
-        switch ($words[1]) {{
+    $words = @($commandAst.ToString() -split '\s+' | Where-Object {{ $_ -ne '' }})
+    # Values for options that take one.
+    if ($words.Count -ge 2 -and $words[-1] -eq '--lang') {{
+        @('ja','en') | Where-Object {{ $_ -like "$wordToComplete*" }} |
+            ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}
+        return
+    }}
+    # The command is the first non-option word.
+    $cmd = $null
+    for ($i = 1; $i -lt $words.Count; $i++) {{
+        $w = $words[$i]
+        if ($w -in @('--lang','-m','--message','--title','--body','--description','-n','--count')) {{ $i++; continue }}
+        if ($w.StartsWith('-')) {{ continue }}
+        $cmd = $w; break
+    }}
+    $candidates = if (-not $cmd) {{ $commands + $options }} else {{
+        switch ($cmd) {{
             'branch' {{ @('list','switch','create','delete') }}
             'hook' {{ @('install','uninstall','status') }}
             'stash' {{ @('push','list','pop','apply','drop','show') }}
             'setting' {{ @('lang','color','auto-update','ja','en','auto','always','never','on','off') }}
             'completion' {{ @('bash','zsh','fish','powershell','cmd') }}
+            'pr' {{ @('list','create') }}
+            'issue' {{ @('list','create') }}
+            'add' {{ $options }}
+            'unstage' {{ $options }}
             default {{ $options }}
         }}
     }}
@@ -280,8 +381,8 @@ pub fn help_topic(lang: Lang, topic: &str) -> Option<String> {
             "sgit scan [--staged|--worktree|--history|<範囲>] [--json] [--allow-secrets]\n  秘密チェックだけ実行。見つかれば終了コード3。\n  .sgitignore の path:<glob> で誤検出を除外でき、件数は表示される。",
         ),
         "hook" => (
-            "sgit hook install|uninstall|status [--json]\n  pre-commit/pre-push hooks so plain git is checked too.\n  Foreign hooks are never overwritten. --no-verify bypasses.",
-            "sgit hook install|uninstall|status [--json]\n  pre-commit/pre-push で素のgitもチェック。他人のフックは\n  上書きしない。--no-verify で回避可能。",
+            "sgit hook install|uninstall|status [--json]\n  pre-commit/commit-msg/pre-push hooks so plain git is checked too.\n  Foreign hooks are never overwritten. --no-verify bypasses.",
+            "sgit hook install|uninstall|status [--json]\n  pre-commit/commit-msg/pre-push で素のgitもチェック。他人のフックは\n  上書きしない。--no-verify で回避可能。",
         ),
         "doctor" => (
             "sgit doctor [--json]\n  Diagnose git/gh, repo, remotes, hooks, config, .sgitignore.",

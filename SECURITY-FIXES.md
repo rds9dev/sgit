@@ -14,6 +14,29 @@
 - `.sgitignore`: `path:<glob>` / `kind:<kind>:<glob>` で誤検出を除外。未知ディレクティブは無効（fail-closed）、`scan_failed`/`scan_too_large` は除外不可。除外は無言ではなく、件数を人間向け出力とJSON（`sgitignore_suppressed`）に必ず出す。doctorがルール数・無効行数を報告する。リポジトリにコミットされるファイルなので、除外の追加自体が差分として見える。
 - `sgit log --oneline/--graph`、`sgit stash push|list|pop|apply|drop|show`: stash参照は `stash@{数字}` のみ許可（オプション注入不可）、dropは確認必須（既定No）、stashメッセージは秘密チェック、showのdiffはマスク表示。
 
+### v1.0.0候補 総合レビュー（DeepSeek max）対応済み
+
+- `.sgitignore` は作業ツリーから読まない。コミット系チェックはindex、push/履歴/範囲チェックはtipコミットから読む（未追跡ファイルで全スキャンを回避できない）。symlink/gitlink/コンフリクト状態の `.sgitignore` はルールなし（fail-closed）。doctorは不在/0ルール/未ステージを区別して常に報告する。
+- `path:` ルールは実ファイルパスにだけ一致する（`path:*` でコミットメッセージを黙らせられない）。ラベル（コミットメッセージ・ブランチ名・作者）の除外は `label:<glob>` か明示的な `kind:` ルールのみ。全スキャン経路でフィルタ方針を統一した。
+- 除外件数は成功時も含め全スキャン系コマンドの人間向け出力とJSON（`sgitignore_suppressed`）に必ず出す。同一findingの重複スキャンは1件として数える。
+- マスク処理が未閉鎖引用符（don't等）で打ち切られない。代入検出・三重クォート判定も同様に継続する。
+- エントロピー検出の除外はspan単位（SRI値そのもの・integrityキー値・data URIペイロードのみ）。integrity等を含む行の無関係な秘密は検出・マスクされる。
+- フック保護: lstatでsymlink/ディレクトリ/特殊ファイルは読まずにforeign扱い、読み取りエラー・非UTF-8もforeign（上書き・削除しない）。sgit製判定は生成ヘッダ（shebang+マーカー+バージョン行、旧形式は生成本文）の署名一致のみ。`commit-msg` フックを追加し、メッセージ（コメント行・scissors除去）と作者情報を検査。pre-pushはref名（ブランチ/タグ）も検査する。hook JSONは操作後の状態を返す。
+- update: プレリリース比較をsemver規則に（rc.10 > rc.2）、タグURLは `https://github.com/rds9dev/sgit/releases/tag/` の完全一致のみ、バージョン文字列の文字種を制限（URL/端末注入不可）、SHA256SUMSの不正行はスキップし矛盾する重複は拒否、`update --check <version>` はusageエラー。tarの名前/型リスト件数一致と重複メンバーも検証する。
+- `install.ps1` にtarメンバー型検証（`tar -tvzf`）と抽出後・宛先のsymlink/reparse point拒否を追加し、install.sh/updateと揃えた。`install.sh` はカスタムインストール先のPATH判定とバージョン形式検証（1.2.3abc拒否）を修正。
+- `sgit branch delete|switch|create`（名前なし）と `branch -d`（名前なし）はusageエラー（同名ブランチを作らない。作るなら `branch create -- delete`）。
+- `sgit setup --yes` はTTYでも対話しない。`--lang` 指定時は言語質問を省略し、非対話setupは既存設定（lang/color/auto_update）を保持する。対話の既定値も既存設定に従う。
+- 言語フォールバック: SGIT_LANG → config → LC_ALL → LC_MESSAGES → LANG → 英語（LANG未設定で日本語にならない）。
+- シェル補完: グローバルオプションがコマンドより前でもサブコマンド補完が効く。fish/PowerShellに setting/pr/issue/add/unstage と `--lang` 値補完を追加。
+- `--json` はヘルプでもJSONを返す。ls-remoteには `--` を付け、`-` 始まりのpush URLは拒否する。
+- 最適化: scan_commitsは親・メッセージ・作者情報を一括取得（コミットごと5プロセス→差分2プロセス）し、差分スキャンを並列化（合計32MB予算はアトミックに共有、超過はfail-closed）。globはDP化（指数バックトラックなし）。作業ツリースキャンも並列化。statusのgit呼び出しを削減。
+
+### 判断事項（v1.0.0候補レビュー）
+
+- 旧形式フック（バージョン行なし）は、生成本文（scan行）まで一致する場合のみsgit製として認識する。マーカー文字列だけを含む外国製フックはforeignとして残るため、旧sgitフックを手で編集していた場合は手動削除が要る。
+- `.sgitignore` の変更はステージして初めてコミット系チェックに効く。push/履歴ではtipコミットの版が効くため、ルール追加と対象ファイルは同じコミットに入れるのが確実。
+- `sgit update <version>` のダウングレード許可は従来通り（明示指定時のみ）。
+
 ## v0.3.0（659bdb2、タグ未発行のままv1.0.0へ統合予定）
 
 - `sgit scan`（--staged/--worktree/--history/<rev-range>）: チェックだけを単体実行できる。範囲指定は検証してから rev-list に渡し、オプション注入はできない。見つかれば exit 3。

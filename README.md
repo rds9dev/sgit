@@ -92,7 +92,7 @@ Error JSON carries a stable `error_code` and `command`. `blocked` is a boolean, 
 
 Exit codes: 0 = success, 1 = failure (cancelled, git failure, conflicts), 2 = usage error / confirmation required, 3 = blocked by the secret check (including too large to scan), 4 = not a repository / gh not logged in / no remote.
 
-`sgit hook install` adds `pre-commit` (checks staged changes) and `pre-push` (checks exactly the range being pushed). Hooks installed by anything else are never overwritten. `--no-verify` bypasses them, so treat this as accident prevention, not a final line of defence.
+`sgit hook install` adds `pre-commit` (checks staged changes), `commit-msg` (checks the commit message and author identity) and `pre-push` (checks exactly the range being pushed, plus the branch/tag name). Hooks installed by anything else are never overwritten or deleted. `--no-verify` bypasses them, so treat this as accident prevention, not a final line of defence.
 
 ## What the secret check covers
 
@@ -116,7 +116,7 @@ This is pattern matching, not magic.
 - Working-file checks in `go --dry-run` and `scan --worktree` cover up to 5MB per file; larger files stop the operation. Diff checks cover 10MB per diff and 32MB in total; beyond that, sgit stops
 - UTF-16/32 files are decoded and checked when they have a BOM, or when the NUL distribution identifies them as UTF-16. A BOM that fails to decode blocks. Unidentifiable binary content is not guaranteed
 - Already-pushed history is outside the normal push check (`scan --history` can look at it). A secret that was already pushed must be revoked/rotated, not just deleted
-- False positives happen. Exclude them with a committed `.sgitignore` (`path:<glob>`, `kind:<kind>:<glob>`; `*` stays in one path segment, `**` crosses). Suppressions are counted and reported in output and JSON (`sgitignore_suppressed`), never silent; unreadable/too-large files cannot be suppressed. Or override once with `--allow-secrets` for things that are really safe
+- False positives happen. Exclude them with a committed `.sgitignore` (`path:<glob>`, `kind:<kind>:<glob>`, `label:<glob>` for commit-message/branch-name findings; `*` stays in one path segment, `**` crosses). Only the staged/committed copy applies — rules are read from the index for commit checks and from the tip commit for push/history checks, so an untracked `.sgitignore` does nothing. `path:` rules match file paths only, never commit messages. Suppressions are counted and reported in output and JSON (`sgitignore_suppressed`), never silent; unreadable/too-large files cannot be suppressed. Or override once with `--allow-secrets` for things that are really safe
 
 ## Authentication
 

@@ -35,18 +35,86 @@ pub struct Version(pub u64, pub u64, pub u64, pub String);
 
 pub fn parse_version(s: &str) -> Option<Version> {
     let s = s.trim().strip_prefix('v').unwrap_or(s.trim());
+    // Build metadata (+...) is validated but ignored for
+    // ordering, per semver.
+    let (s, build) = match s.split_once('+') {
+        Some((v, b)) => (v, Some(b)),
+        None => (s, None),
+    };
+    if let Some(build) = build {
+        if build.is_empty()
+            || !build
+                .split('.')
+                .all(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        {
+            return None;
+        }
+    }
     let (core, pre) = match s.split_once('-') {
-        Some((c, p)) => (c, p.to_string()),
+        Some((c, p)) if !p.is_empty() => (c, p.to_string()),
+        Some(_) => return None,
         None => (s, String::new()),
     };
+    // Prerelease identifiers: [0-9A-Za-z-], dot-separated, no
+    // empty identifier, numeric ones without leading zeros.
+    // Anything else (/, ?, #, control chars) is rejected here
+    // so it can never reach a URL or the terminal.
+    if !pre.is_empty()
+        && !pre.split('.').all(|id| {
+            !id.is_empty()
+                && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && !(id.len() > 1
+                    && id.starts_with('0')
+                    && id.chars().all(|c| c.is_ascii_digit()))
+        })
+    {
+        return None;
+    }
     let mut it = core.split('.');
-    let major: u64 = it.next()?.parse().ok()?;
-    let minor: u64 = it.next()?.parse().ok()?;
-    let patch: u64 = it.next()?.parse().ok()?;
+    let mut parts = [0u64; 3];
+    for slot in &mut parts {
+        let part = it.next()?;
+        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
     if it.next().is_some() {
         return None;
     }
-    Some(Version(major, minor, patch, pre))
+    Some(Version(parts[0], parts[1], parts[2], pre))
+}
+
+/// Semver prerelease ordering: dot-separated identifiers,
+/// numeric ones compared numerically and ranking below
+/// alphanumeric ones, shorter lists below longer ones.
+fn prerelease_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let xn = x.chars().all(|c| c.is_ascii_digit());
+                let yn = y.chars().all(|c| c.is_ascii_digit());
+                let ord = match (xn, yn) {
+                    (true, true) => x
+                        .parse::<u64>()
+                        .unwrap_or(u64::MAX)
+                        .cmp(&y.parse::<u64>().unwrap_or(u64::MAX)),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
 }
 
 impl Version {
@@ -58,7 +126,10 @@ impl Version {
         match (self.3.is_empty(), other.3.is_empty()) {
             (true, false) => true,
             (false, true) => false,
-            _ => self.3 > other.3,
+            (true, true) => false,
+            (false, false) => {
+                prerelease_cmp(&self.3, &other.3) == std::cmp::Ordering::Greater
+            }
         }
     }
 }
@@ -97,7 +168,16 @@ fn curl(url: &str, max_secs: u32) -> Result<Vec<u8>, String> {
 }
 
 pub fn parse_tag_url(url: &str) -> Option<String> {
-    let tag = url.trim().rsplit("/tag/").next()?;
+    // Exact host + repository path: a redirect anywhere else
+    // (even https) is not a sgit release.
+    let tag = url
+        .trim()
+        .strip_prefix(&format!("https://github.com/{REPO}/releases/tag/"))?;
+    if tag.is_empty()
+        || tag.chars().any(|c| matches!(c, '/' | '?' | '#') || c.is_control())
+    {
+        return None;
+    }
     parse_version(tag)?;
     Some(tag.to_string())
 }
@@ -136,18 +216,26 @@ pub fn latest_tag() -> Result<String, String> {
 }
 
 pub fn expected_hash(sums: &str, asset: &str) -> Option<String> {
+    let mut found: Option<String> = None;
     for line in sums.lines() {
+        // Malformed lines are skipped, never abort the search:
+        // one blank line must not hide the real entry.
         let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
-        if name == asset
+        let Some(hash) = parts.next() else { continue };
+        let Some(name) = parts.next() else { continue };
+        if name.trim_start_matches('*') == asset
             && hash.len() == 64
             && hash.chars().all(|c| c.is_ascii_hexdigit())
         {
-            return Some(hash.to_ascii_lowercase());
+            let hash = hash.to_ascii_lowercase();
+            match &found {
+                // Duplicate entries that disagree: refuse.
+                Some(prev) if *prev != hash => return None,
+                _ => found = Some(hash),
+            }
         }
     }
-    None
+    found
 }
 
 const K: [u32; 64] = [
@@ -240,6 +328,19 @@ fn temp_dir() -> Result<PathBuf, String> {
 }
 
 fn check_members(listing: &str, verbose: &str) -> Result<(), String> {
+    // The name listing and the type listing must describe the
+    // same members, with no duplicates hiding between them.
+    let names: Vec<&str> = listing.lines().collect();
+    if names.len() != verbose.lines().count() {
+        return Err("archive listing mismatch".to_string());
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for member in &names {
+        if seen.contains(member) {
+            return Err(format!("duplicate file in archive: {member}"));
+        }
+        seen.push(member);
+    }
     for member in listing.lines() {
         match member {
             "sgit" | "./sgit" | "sgit.exe" | "./sgit.exe" | "README.md" | "./README.md" | "README_JP.md"
@@ -442,7 +543,7 @@ mod tests {
         assert_eq!(asset_for("windows", "x86_64"), Some("sgit-x86_64-pc-windows-msvc.tar.gz"));
         assert_eq!(asset_for("windows", "aarch64"), None);
         assert_eq!(asset_for("freebsd", "x86_64"), None);
-        assert!(check_members("sgit.exe\nREADME.md\n", "-rwxr-xr-x sgit.exe\n").is_ok());
+        assert!(check_members("sgit.exe\nREADME.md\n", "-rwxr-xr-x sgit.exe\n-rw-r--r-- README.md\n").is_ok());
     }
 
     #[test]
@@ -462,8 +563,67 @@ mod tests {
     }
 
     #[test]
+    fn prerelease_ordering_and_validation() {
+        let v = |s: &str| parse_version(s).unwrap();
+        assert!(v("2.0.0-rc.10").newer_than(&v("2.0.0-rc.2")));
+        assert!(!v("2.0.0-rc.2").newer_than(&v("2.0.0-rc.10")));
+        assert!(v("1.0.0-alpha.1").newer_than(&v("1.0.0-alpha")));
+        assert!(v("1.0.0-alpha.beta").newer_than(&v("1.0.0-alpha.1")));
+        assert!(v("1.0.0-beta").newer_than(&v("1.0.0-alpha.beta")));
+        assert!(v("1.0.0").newer_than(&v("1.0.0-rc.99")));
+        assert!(!v("1.0.0").newer_than(&v("1.0.0")));
+        for bad in [
+            "1.0.0-rc/1",
+            "1.0.0-rc?x",
+            "1.0.0-rc#x",
+            "1.0.0-",
+            "1.0.0-rc..1",
+            "1.0.0-01",
+            "1.2.3abc",
+            "+1.2.3",
+            "1.2.x",
+        ] {
+            assert_eq!(parse_version(bad), None, "{bad}");
+        }
+        assert!(parse_version("v1.0.0+build.1").is_some());
+    }
+
+    #[test]
+    fn tag_url_and_sums_hardening() {
+        assert_eq!(parse_tag_url("https://evil.example/tag/v1.2.3"), None);
+        assert_eq!(
+            parse_tag_url("https://github.com/other/sgit/releases/tag/v1.2.3"),
+            None
+        );
+        assert_eq!(
+            parse_tag_url("https://github.com/rds9dev/sgit/releases/tag/v1.2.3/extra"),
+            None
+        );
+        let hash = "b".repeat(64);
+        // Blank/malformed lines before the entry are skipped.
+        assert_eq!(
+            expected_hash(
+                &format!("\nmalformed\n{hash}  asset.tar.gz\n"),
+                "asset.tar.gz"
+            ),
+            Some(hash.clone())
+        );
+        // Conflicting duplicates are refused.
+        assert_eq!(
+            expected_hash(
+                &format!("{hash}  asset.tar.gz\n{}  asset.tar.gz\n", "c".repeat(64)),
+                "asset.tar.gz"
+            ),
+            None
+        );
+        // Mismatched/duplicate archive listings are refused.
+        assert!(check_members("sgit\nsgit\n", "-rwx sgit\n-rwx sgit\n").is_err());
+        assert!(check_members("sgit\n", "-rwx sgit\n-rw- README.md\n").is_err());
+    }
+
+    #[test]
     fn archive_members() {
-        assert!(check_members("sgit\nREADME.md\n", "-rwxr-xr-x sgit\n").is_ok());
+        assert!(check_members("sgit\nREADME.md\n", "-rwxr-xr-x sgit\n-rw-r--r-- README.md\n").is_ok());
         assert!(check_members("../evil\n", "-rw-r--r-- x\n").is_err());
         assert!(check_members("sgit\n", "lrwxrwxrwx sgit -> /etc/passwd\n").is_err());
     }

@@ -5,12 +5,20 @@ pub struct Finding {
     pub file: String,
     pub line: Option<usize>,
     pub kind: &'static str,
+    /// True when `file` is a real repository path. Labels such as
+    /// "(commit message)" are not paths and path: rules must
+    /// never match them.
+    pub is_path: bool,
 }
 
 /// .sgitignore: explicit, committed false-positive suppression.
-/// One rule per line:
+/// Rules are read from the snapshot being scanned (the index for
+/// staged/commit checks, the tip commit for push/history checks),
+/// never from an untracked working-tree file. One rule per line:
 ///   path:<glob>          suppress findings in matching files
 ///   kind:<kind>:<glob>   suppress only that finding kind
+///   label:<glob>         suppress label findings (commit
+///                        message, branch name, ...) matching glob
 ///   <glob>               same as path:<glob>
 /// Globs: `*` within a path segment, `**` across segments, `?`
 /// one non-separator character. A pattern without `/` also matches
@@ -19,6 +27,7 @@ pub struct Finding {
 #[derive(Debug, Clone)]
 pub struct IgnoreRule {
     pub kind: Option<String>,
+    pub label_only: bool,
     pub glob: String,
 }
 
@@ -35,10 +44,13 @@ pub fn parse_sgitignore(content: &str) -> (Vec<IgnoreRule>, usize) {
             continue;
         }
         let rule = if let Some(glob) = line.strip_prefix("path:") {
-            Some(IgnoreRule { kind: None, glob: glob.trim().to_string() })
+            Some(IgnoreRule { kind: None, label_only: false, glob: glob.trim().to_string() })
+        } else if let Some(glob) = line.strip_prefix("label:") {
+            Some(IgnoreRule { kind: None, label_only: true, glob: glob.trim().to_string() })
         } else if let Some(rest) = line.strip_prefix("kind:") {
             rest.split_once(':').map(|(kind, glob)| IgnoreRule {
                 kind: Some(kind.trim().to_string()),
+                label_only: false,
                 glob: glob.trim().to_string(),
             })
         } else if line.contains(':') && !line.contains('/') {
@@ -46,7 +58,7 @@ pub fn parse_sgitignore(content: &str) -> (Vec<IgnoreRule>, usize) {
             // the rule does nothing.
             None
         } else {
-            Some(IgnoreRule { kind: None, glob: line.to_string() })
+            Some(IgnoreRule { kind: None, label_only: false, glob: line.to_string() })
         };
         match rule {
             Some(r) if !r.glob.is_empty() && r.glob.len() <= 512 => rules.push(r),
@@ -57,44 +69,43 @@ pub fn parse_sgitignore(content: &str) -> (Vec<IgnoreRule>, usize) {
 }
 
 fn glob_match(pattern: &str, path: &str) -> bool {
+    // Iterative DP over (pattern, path) positions: O(p * s), no
+    // exponential backtracking on patterns like *a*a*a*b and no
+    // recursion-depth limit. Semantics: `**/` matches zero or
+    // more leading segments, a trailing `**` matches everything,
+    // `*` stays inside one segment, `?` is one non-separator.
     fn inner(p: &[u8], s: &[u8]) -> bool {
-        if p.is_empty() {
-            return s.is_empty();
-        }
-        if p.starts_with(b"**/") {
-            // **/ matches zero or more leading segments.
-            if inner(&p[3..], s) {
-                return true;
+        let (np, ns) = (p.len(), s.len());
+        // dp[pi * (ns + 1) + si]: pattern[pi..] matches path[si..].
+        let mut dp = vec![false; (np + 1) * (ns + 1)];
+        let at = |dp: &[bool], pi: usize, si: usize| dp[pi * (ns + 1) + si];
+        for pi in (0..=np).rev() {
+            for si in (0..=ns).rev() {
+                let v = if pi == np {
+                    si == ns
+                } else if p[pi..].starts_with(b"**/") {
+                    // Zero segments, or consume through the next '/'.
+                    at(&dp, pi + 3, si)
+                        || match s[si..].iter().position(|b| *b == b'/') {
+                            Some(i) => at(&dp, pi, si + i + 1),
+                            None => false,
+                        }
+                } else if &p[pi..] == b"**" {
+                    true
+                } else if p[pi] == b'*' {
+                    at(&dp, pi + 1, si)
+                        || (si < ns && s[si] != b'/' && at(&dp, pi, si + 1))
+                } else if si == ns {
+                    false
+                } else if p[pi] == b'?' {
+                    s[si] != b'/' && at(&dp, pi + 1, si + 1)
+                } else {
+                    p[pi] == s[si] && at(&dp, pi + 1, si + 1)
+                };
+                dp[pi * (ns + 1) + si] = v;
             }
-            return match s.iter().position(|b| *b == b'/') {
-                Some(i) => inner(p, &s[i + 1..]),
-                None => false,
-            };
         }
-        if p == b"**" {
-            return true;
-        }
-        if p[0] == b'*' {
-            // * stays inside one segment.
-            let rest = &p[1..];
-            let mut i = 0;
-            loop {
-                if inner(rest, &s[i..]) {
-                    return true;
-                }
-                if i >= s.len() || s[i] == b'/' {
-                    return false;
-                }
-                i += 1;
-            }
-        }
-        if s.is_empty() {
-            return false;
-        }
-        if p[0] == b'?' {
-            return s[0] != b'/' && inner(&p[1..], &s[1..]);
-        }
-        p[0] == s[0] && inner(&p[1..], &s[1..])
+        at(&dp, 0, 0)
     }
     let path = path.replace('\\', "/");
     if inner(pattern.as_bytes(), path.as_bytes()) {
@@ -114,46 +125,77 @@ impl IgnoreRule {
                 return false;
             }
         }
-        // Labels like "(commit message)" are not paths; only an
-        // explicit kind rule with a matching glob can suppress them.
+        if self.label_only {
+            // label: rules target "(commit message)" style labels.
+            return !finding.is_path && glob_match(&self.glob, &finding.file);
+        }
+        if self.kind.is_none() && !finding.is_path {
+            // path:/bare rules match real paths only. A broad
+            // path:* must not silence commit-message findings;
+            // that takes an explicit kind: or label: rule.
+            return false;
+        }
         glob_match(&self.glob, &finding.file)
     }
 }
 
-static IGNORE_RULES: std::sync::Mutex<Vec<IgnoreRule>> = std::sync::Mutex::new(Vec::new());
-static SUPPRESSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static IGNORE_RULES: std::sync::OnceLock<
+    std::sync::Mutex<std::sync::Arc<Vec<IgnoreRule>>>,
+> = std::sync::OnceLock::new();
 
-/// Load <root>/.sgitignore. Missing file = no rules. Oversized or
-/// unreadable file = no rules (fail closed, doctor reports it).
-pub fn load_sgitignore(root: &str) -> (usize, usize) {
-    let path = Path::new(root).join(".sgitignore");
-    let (rules, invalid) = match std::fs::metadata(&path) {
-        Ok(m) if m.is_file() && m.len() <= 65_536 => {
-            match std::fs::read_to_string(&path) {
-                Ok(content) => parse_sgitignore(&content),
-                Err(_) => (Vec::new(), 1),
-            }
-        }
-        Ok(_) => (Vec::new(), 1),
-        Err(_) => (Vec::new(), 0),
+fn ignore_rules_slot(
+) -> &'static std::sync::Mutex<std::sync::Arc<Vec<IgnoreRule>>> {
+    IGNORE_RULES.get_or_init(|| std::sync::Mutex::new(std::sync::Arc::new(Vec::new())))
+}
+/// Distinct suppressed findings (file, line, kind), so scanning
+/// the same secret twice in one command counts it once.
+static SUPPRESSED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<(String, Option<usize>, &'static str)>>,
+> = std::sync::OnceLock::new();
+
+fn suppressed_slot() -> &'static std::sync::Mutex<
+    std::collections::HashSet<(String, Option<usize>, &'static str)>,
+> {
+    SUPPRESSED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Install the .sgitignore rules of the snapshot being scanned.
+/// `None` = no .sgitignore in that snapshot (no rules). The
+/// caller (git.rs) reads the content from the index or a commit;
+/// an untracked working-tree file is never consulted.
+/// Returns (rule count, invalid line count).
+pub fn set_sgitignore(content: Option<&str>) -> (usize, usize) {
+    let (rules, invalid) = match content {
+        Some(content) if content.len() <= 65_536 => parse_sgitignore(content),
+        Some(_) => (Vec::new(), 1),
+        None => (Vec::new(), 0),
     };
     let count = rules.len();
-    if let Ok(mut slot) = IGNORE_RULES.lock() {
-        *slot = rules;
+    if let Ok(mut slot) = ignore_rules_slot().lock() {
+        *slot = std::sync::Arc::new(rules);
     }
     (count, invalid)
 }
 
 pub fn suppressed_count() -> usize {
-    SUPPRESSED.load(std::sync::atomic::Ordering::Relaxed)
+    suppressed_slot().lock().map(|set| set.len()).unwrap_or(0)
 }
 
-/// Drop findings matched by .sgitignore, counting every drop so
-/// the caller can report it. scan_failed / scan_too_large are
-/// never suppressed: an unscanned file is not a false positive.
+/// Reset the suppressed-finding ledger. Called once per command
+/// so counts accumulate across the command's scans.
+pub fn reset_suppressed() {
+    if let Ok(mut set) = suppressed_slot().lock() {
+        set.clear();
+    }
+}
+
+/// Drop findings matched by .sgitignore, counting every distinct
+/// drop so the caller can report it. scan_failed /
+/// scan_too_large are never suppressed: an unscanned file is not
+/// a false positive.
 pub fn filter_ignored(findings: Vec<Finding>) -> Vec<Finding> {
-    let rules = match IGNORE_RULES.lock() {
-        Ok(slot) => slot.clone(),
+    let rules = match ignore_rules_slot().lock() {
+        Ok(slot) => std::sync::Arc::clone(&slot),
         Err(_) => return findings,
     };
     if rules.is_empty() {
@@ -165,8 +207,8 @@ pub fn filter_ignored(findings: Vec<Finding>) -> Vec<Finding> {
             || !rules.iter().any(|r| r.matches(&f))
         {
             kept.push(f);
-        } else {
-            SUPPRESSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if let Ok(mut set) = suppressed_slot().lock() {
+            set.insert((f.file.clone(), f.line, f.kind));
         }
     }
     kept
@@ -1241,7 +1283,10 @@ fn has_assignment_secret(line: &str) -> bool {
                 j += 1;
             }
             if j >= bytes.len() {
-                break;
+                // Unclosed quote (don't, a stray apostrophe): skip
+                // it and keep scanning the rest of the line.
+                i += 1;
+                continue;
             }
             (&line[i + 1..j], j + 1)
         } else {
@@ -1340,74 +1385,87 @@ pub fn high_entropy_spans(text: &str) -> Vec<(usize, usize)> {
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\n', '\r']);
         let lower = content.to_ascii_lowercase();
-        let skip_line = lower.contains("integrity")
-            || lower.contains("data:image")
-            || lower.contains(";base64,");
-        if !skip_line {
-            let bytes = content.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() {
-                let is_candidate = |b: u8| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'/' | b'=')
-                };
-                if !is_candidate(bytes[i]) {
-                    i += 1;
-                    continue;
-                }
-                let start = i;
-                while i < bytes.len() && is_candidate(bytes[i]) {
-                    i += 1;
-                }
-                // Trim separators/padding glued to either end.
-                let mut s = start;
-                let mut e = i;
-                while s < e && matches!(bytes[s], b'_' | b'-' | b'+' | b'/' | b'=') {
-                    s += 1;
-                }
-                while e > s && matches!(bytes[e - 1], b'_' | b'-' | b'+' | b'/') {
-                    e -= 1;
-                }
-                if e - s < 20 {
-                    continue;
-                }
-                let cand = &content[s..e];
-                // sha512-<base64> style integrity values.
-                let before = &lower[..s];
-                if ["sha512-", "sha384-", "sha256-", "sha1-", "md5-"]
-                    .iter()
-                    .any(|p| before.ends_with(p))
+        let bytes = content.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let is_candidate = |b: u8| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'/' | b'=')
+            };
+            if !is_candidate(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && is_candidate(bytes[i]) {
+                i += 1;
+            }
+            // Trim separators/padding glued to either end.
+            let mut s = start;
+            let mut e = i;
+            while s < e && matches!(bytes[s], b'_' | b'-' | b'+' | b'/' | b'=') {
+                s += 1;
+            }
+            while e > s && matches!(bytes[e - 1], b'_' | b'-' | b'+' | b'/') {
+                e -= 1;
+            }
+            if e - s < 20 {
+                continue;
+            }
+            let cand = &content[s..e];
+            // Span-level exclusions only: an unrelated secret on
+            // the same line as an integrity hash / data URI is
+            // still flagged. Exempt are SRI values themselves
+            // (sha512-<base64> as one token, or the value of an
+            // integrity key) and data-URI base64 payloads.
+            let cand_lower = &lower[s..e];
+            if ["sha512-", "sha384-", "sha256-", "sha1-", "md5-"]
+                .iter()
+                .any(|p| cand_lower.starts_with(p))
+            {
+                continue;
+            }
+            let before = &lower[..s];
+            if before.ends_with(";base64,") || before.ends_with("base64,") {
+                continue;
+            }
+            if let Some(pos) = before.rfind("integrity") {
+                let between = &before[pos + "integrity".len()..];
+                if between.len() <= 6
+                    && between
+                        .chars()
+                        .all(|c| matches!(c, '"' | '\'' | ':' | '=' | ' ' | '\t'))
                 {
                     continue;
                 }
-                let upper = cand.bytes().filter(|b| b.is_ascii_uppercase()).count();
-                let lower_n = cand.bytes().filter(|b| b.is_ascii_lowercase()).count();
-                let digit = cand.bytes().filter(|b| b.is_ascii_digit()).count();
-                if upper < 2 || lower_n < 2 || digit < 2 {
-                    continue;
-                }
-                // A path-like run (a/b/c) without base64 symbols is
-                // code, not a secret, unless it is very long.
-                if cand.contains('/')
-                    && !cand.contains('+')
-                    && !cand.contains('=')
-                    && cand.len() < 32
-                {
-                    continue;
-                }
-                let letters = upper + lower_n;
-                let vowels = cand
-                    .bytes()
-                    .filter(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'A' | b'E' | b'I' | b'O' | b'U'))
-                    .count();
-                if letters > 0 && vowels * 100 > letters * 35 {
-                    continue;
-                }
-                if placeholder_quoted(cand) || placeholder(cand) {
-                    continue;
-                }
-                if shannon_entropy(cand) >= 4.5 {
-                    spans.push((offset + s, offset + e));
-                }
+            }
+            let upper = cand.bytes().filter(|b| b.is_ascii_uppercase()).count();
+            let lower_n = cand.bytes().filter(|b| b.is_ascii_lowercase()).count();
+            let digit = cand.bytes().filter(|b| b.is_ascii_digit()).count();
+            if upper < 2 || lower_n < 2 || digit < 2 {
+                continue;
+            }
+            // A path-like run (a/b/c) without base64 symbols is
+            // code, not a secret, unless it is very long.
+            if cand.contains('/')
+                && !cand.contains('+')
+                && !cand.contains('=')
+                && cand.len() < 32
+            {
+                continue;
+            }
+            let letters = upper + lower_n;
+            let vowels = cand
+                .bytes()
+                .filter(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'A' | b'E' | b'I' | b'O' | b'U'))
+                .count();
+            if letters > 0 && vowels * 100 > letters * 35 {
+                continue;
+            }
+            if placeholder_quoted(cand) || placeholder(cand) {
+                continue;
+            }
+            if shannon_entropy(cand) >= 4.5 {
+                spans.push((offset + s, offset + e));
             }
         }
         offset += line.len();
@@ -1549,7 +1607,10 @@ fn triple_quote_opener(line: &str) -> Option<&'static str> {
                 j += 1;
             }
             if j >= bytes.len() {
-                break;
+                // Unclosed quote (don't, a stray apostrophe): skip
+                // it and keep scanning the rest of the line.
+                i += 1;
+                continue;
             }
             (&line[i + 1..j], j + 1)
         } else {
@@ -1605,12 +1666,14 @@ pub fn scan_file_names(files: &[String], kind: &'static str) -> Vec<Finding> {
                     file: f.clone(),
                     line: None,
                     kind,
+                    is_path: true,
                 })
             } else if scan_line(f) {
                 Some(Finding {
                     file: f.clone(),
                     line: None,
                     kind: "secret_in_path",
+                    is_path: true,
                 })
             } else {
                 None
@@ -1622,15 +1685,20 @@ pub fn scan_file_names(files: &[String], kind: &'static str) -> Vec<Finding> {
 
 pub fn scan_text(text: &str, label: &str) -> Vec<Finding> {
     let mut scanner = LineScanner::new();
-    text.lines()
+    let findings: Vec<Finding> = text
+        .lines()
         .enumerate()
         .filter(|(_, line)| scanner.feed(line))
         .map(|(i, _)| Finding {
             file: label.to_string(),
             line: Some(i + 1),
             kind: "secret_value",
+            is_path: false,
         })
-        .collect()
+        .collect();
+    // Same filtering as every other scan path: kind:/label:
+    // rules may suppress label findings, path: rules may not.
+    filter_ignored(findings)
 }
 
 /// Decode a C-quoted diff path ("b/path\tname") as git emits for
@@ -1726,6 +1794,7 @@ pub fn scan_diff(diff: &str) -> Vec<Finding> {
         } else if let Some(added) = line.strip_prefix('+') {
             if scanner.feed(added) {
                 findings.push(Finding {
+                    is_path: !file.is_empty(),
                     file: file.clone(),
                     line: Some(line_no),
                     kind: "secret_value",
@@ -1824,98 +1893,125 @@ pub fn decode_wide_text(bytes: &[u8]) -> Result<Option<String>, ()> {
 
 pub const MAX_FILE_BYTES: u64 = 5_000_000;
 
-pub fn scan_working_files(root: &str, files: &[String]) -> Vec<Finding> {
+fn scan_one_working_file(root: &str, file: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
-    for file in files {
-        if is_secret_file(file) {
-            continue;
+    if is_secret_file(file) {
+        return findings;
+    }
+    let fail = |kind: &'static str| Finding {
+        file: file.to_string(),
+        line: None,
+        kind,
+        is_path: true,
+    };
+    let path = Path::new(root).join(file);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return findings,
+        Err(_) => {
+            findings.push(fail("scan_failed"));
+            return findings;
         }
-        let path = Path::new(root).join(file);
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                findings.push(Finding {
-                    file: file.clone(),
-                    line: None,
-                    kind: "scan_failed",
-                });
-                continue;
-            }
-        };
-        // A symlink commits its target path as text, not the target
-        // content. Scan the path, never follow it outside the repo.
-        if meta.file_type().is_symlink() {
-            match std::fs::read_link(&path) {
-                Ok(target) => {
-                    if scan_line(&target.to_string_lossy()) {
-                        findings.push(Finding {
-                            file: file.clone(),
-                            line: Some(1),
-                            kind: "secret_value",
-                        });
-                    }
+    };
+    // A symlink commits its target path as text, not the target
+    // content. Scan the path, never follow it outside the repo.
+    if meta.file_type().is_symlink() {
+        match std::fs::read_link(&path) {
+            Ok(target) => {
+                if scan_line(&target.to_string_lossy()) {
+                    findings.push(Finding {
+                        file: file.to_string(),
+                        line: Some(1),
+                        kind: "secret_value",
+                        is_path: true,
+                    });
                 }
-                // Unreadable symlink target: fail closed, like
-                // every other read failure.
-                Err(_) => findings.push(Finding {
-                    file: file.clone(),
-                    line: None,
-                    kind: "scan_failed",
-                }),
             }
-            continue;
+            // Unreadable symlink target: fail closed, like
+            // every other read failure.
+            Err(_) => findings.push(fail("scan_failed")),
         }
-        if !meta.is_file() {
-            continue;
+        return findings;
+    }
+    if !meta.is_file() {
+        return findings;
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        findings.push(fail("scan_too_large"));
+        return findings;
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => {
+            findings.push(fail("scan_failed"));
+            return findings;
         }
-        if meta.len() > MAX_FILE_BYTES {
+    };
+    let text = match decode_wide_text(&bytes) {
+        Ok(Some(text)) => text,
+        Ok(None) => String::from_utf8_lossy(&bytes).to_string(),
+        Err(()) => {
+            // Claimed UTF-16/32 but undecodable: block.
+            findings.push(fail("scan_failed"));
+            return findings;
+        }
+    };
+    let mut scanner = LineScanner::new();
+    for (i, line) in text.lines().enumerate() {
+        if scanner.feed(line) {
             findings.push(Finding {
-                file: file.clone(),
-                line: None,
-                kind: "scan_too_large",
+                file: file.to_string(),
+                line: Some(i + 1),
+                kind: "secret_value",
+                is_path: true,
             });
-            continue;
-        }
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(_) => {
-                findings.push(Finding {
-                    file: file.clone(),
-                    line: None,
-                    kind: "scan_failed",
-                });
-                continue;
-            }
-        };
-        let text = match decode_wide_text(&bytes) {
-            Ok(Some(text)) => text,
-            Ok(None) => String::from_utf8_lossy(&bytes).to_string(),
-            Err(()) => {
-                // Claimed UTF-16/32 but undecodable: block.
-                findings.push(Finding {
-                    file: file.clone(),
-                    line: None,
-                    kind: "scan_failed",
-                });
-                continue;
-            }
-        };
-        let mut scanner = LineScanner::new();
-        for (i, line) in text.lines().enumerate() {
-            if scanner.feed(line) {
-                findings.push(Finding {
-                    file: file.clone(),
-                    line: Some(i + 1),
-                    kind: "secret_value",
-                });
-                break;
-            }
+            break;
         }
     }
-    filter_ignored(findings)
+    findings
 }
 
+pub fn scan_working_files(root: &str, files: &[String]) -> Vec<Finding> {
+    // Files are independent: scan chunks in parallel, keeping
+    // the original order in the result.
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    let findings = if threads <= 1 || files.len() < 16 {
+        files
+            .iter()
+            .flat_map(|f| scan_one_working_file(root, f))
+            .collect()
+    } else {
+        let chunk = files.len().div_ceil(threads);
+        let parts: Vec<Vec<Finding>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = files
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .flat_map(|f| scan_one_working_file(root, f))
+                            .collect::<Vec<Finding>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| {
+                    vec![Finding {
+                        file: "(worktree)".to_string(),
+                        line: None,
+                        kind: "scan_failed",
+                        is_path: false,
+                    }]
+                }))
+                .collect()
+        });
+        parts.into_iter().flatten().collect()
+    };
+    filter_ignored(findings)
+}
 
 /// Mask secret-shaped values in text that is about to be printed
 /// (errors, success output, JSON). Uses the same patterns as the
@@ -2078,7 +2174,10 @@ pub fn mask_secrets(s: &str) -> String {
                     j += 1;
                 }
                 if j >= bytes.len() || bytes[j] != q {
-                    break;
+                    // Unclosed quote: skip it, do not abandon
+                    // masking for the rest of the text.
+                    i += 1;
+                    continue;
                 }
                 (&s[i + 1..j], j + 1)
             } else {
@@ -2768,6 +2867,7 @@ mod tests {
             file: file.to_string(),
             line: Some(1),
             kind,
+            is_path: true,
         };
         assert!(rules[0].matches(&f("tests/fixtures/a/b.txt", "secret_value")));
         assert!(!rules[0].matches(&f("tests/other.txt", "secret_value")));
@@ -2778,5 +2878,72 @@ mod tests {
         assert!(glob_match("**/*.lock", "a/b/c.lock"));
         assert!(glob_match("**/*.lock", "c.lock"));
         assert!(!glob_match("src/*.rs", "src/sub/a.rs"));
+        // Adversarial glob: DP matching must finish instantly
+        // where naive backtracking would hang.
+        assert!(!glob_match(
+            "*a*a*a*a*a*a*a*a*a*a*a*a*b",
+            &"a".repeat(200)
+        ));
+        assert!(glob_match("*a*a*b", "aaab"));
+    }
+
+    #[test]
+    fn path_rules_never_match_labels() {
+        let (rules, invalid) = parse_sgitignore("path:*\nlabel:(commit message)\nkind:secret_value:*\n");
+        assert_eq!(invalid, 0);
+        let label = Finding {
+            file: "(commit message)".to_string(),
+            line: Some(1),
+            kind: "secret_value",
+            is_path: false,
+        };
+        let path = Finding {
+            file: "src/main.rs".to_string(),
+            line: Some(1),
+            kind: "secret_value",
+            is_path: true,
+        };
+        // path:* matches paths only, never the label.
+        assert!(!rules[0].matches(&label));
+        assert!(rules[0].matches(&path));
+        // label: matches labels only.
+        assert!(rules[1].matches(&label));
+        assert!(!rules[1].matches(&path));
+        // Explicit kind: may suppress either, by design.
+        assert!(rules[2].matches(&label));
+        assert!(rules[2].matches(&path));
+    }
+
+    #[test]
+    fn unclosed_quote_does_not_stop_masking_or_detection() {
+        let secret = "hunter2hunter2";
+        let text = format!("don't panic\npassword = \"{secret}\"\n");
+        let masked = mask_secrets(&text);
+        assert!(!masked.contains(secret), "{masked}");
+        assert!(scan_line(&format!("don't password = \"{secret}\"")));
+        assert!(scan_line(&format!("note 'x password = \"{secret}\"")));
+    }
+
+    #[test]
+    fn entropy_exclusion_is_span_level() {
+        let secret = "7jDy1zQs5fTd2kXb0kFg9vMh6x";
+        // Same line as integrity / data URI: still detected
+        // and masked.
+        for line in [
+            format!("const k = \"{secret}\"; // integrity"),
+            format!("const k = \"{secret}\"; const d = \"data:image/png;base64,iVBORw0KGgo=\";"),
+            format!("x = \"{secret}\"; y = \";base64,AAAA\";"),
+        ] {
+            assert!(scan_line(&line), "{line}");
+            assert!(!mask_secrets(&line).contains(secret), "{line}");
+        }
+        // The SRI value / data payload itself stays clean.
+        let sri = format!(
+            "\"integrity\": \"sha512-{}{}==\"",
+            "xK9mP2qR7vN4wL8zB3cF6hJ1", "aB3dE6gH9jK2mN5pQ7rS9tUv"
+        );
+        assert!(!scan_line(&sri), "{sri}");
+        let bare = "\"integrity\": \"xK9mP2qR7vN4wL8zB3cF6hJ1aB3dE6gH9jK2mN5pQ7rS9tUv==\"";
+        assert!(!scan_line(bare), "{bare}");
     }
 }
