@@ -3,6 +3,23 @@
 gitをもっと分かりやすくするCLI。gituiみたいなTUIが苦手な人向け。
 秘密情報（.env、鍵、トークンっぽい値）を見つけたら、警告で流さず止めます。
 
+## インストール
+
+Linux（x86_64）用。`~/.local/bin/sgit` に入れて、PATHも通します。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rds9dev/safe-git-push/main/install.sh | sh
+```
+
+中身を見てから実行したい場合はこちら:
+
+```bash
+curl -fsSL -o install.sh https://raw.githubusercontent.com/rds9dev/safe-git-push/main/install.sh
+sh install.sh
+```
+
+バージョンを指定するなら `sh install.sh v0.1.0`。
+
 ## 使い方
 
 ```bash

@@ -20,6 +20,7 @@ struct Opts {
     delete: bool,
     push: bool,
     help: bool,
+    version: bool,
     message: Option<String>,
     title: Option<String>,
     body: Option<String>,
@@ -137,6 +138,7 @@ fn parse_args(args: &[String]) -> Result<(String, Vec<String>, Opts), String> {
             "--push" => opts.push = true,
             "-d" | "--delete" => opts.delete = true,
             "--help" | "-h" => opts.help = true,
+            "--version" | "-V" => opts.version = true,
             "-m" | "--message" => opts.message = Some(value(&mut i)?),
             "--title" => opts.title = Some(value(&mut i)?),
             "--body" => opts.body = Some(value(&mut i)?),
@@ -881,6 +883,10 @@ fn main() -> ExitCode {
     let color = out::color_enabled(opts.json);
     let ctx = Ctx { lang, opts, color };
 
+    if ctx.opts.version || command == "version" {
+        println!("sgit {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if ctx.opts.help || command.is_empty() || command == "help" {
         print!("{}", help(lang));
         return ExitCode::SUCCESS;
