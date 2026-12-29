@@ -119,8 +119,8 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         ),
         "scan_too_large" => ("大きすぎてチェックできません", "too large to scan"),
         "public_confirm" => (
-            "公開（public）リポジトリとして作ります。誰でも見られます。いいですか？ [Y/n] ",
-            "Create this as a public repository? Anyone will be able to see it. [Y/n] ",
+            "公開（public）リポジトリとして作ります。誰でも見られます。いいですか？ [y/N] ",
+            "Create this as a public repository? Anyone will be able to see it. [y/N] ",
         ),
         "go_confirm_push_only" => (
             "push待ちのコミットをpushしますか？ [Y/n] ",
@@ -148,6 +148,67 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         ),
         "unknown_command" => ("知らないコマンドです", "Unknown command"),
         "unknown_flag" => ("知らないオプションです", "Unknown option"),
+        "secret_hint_tracked" => (
+            "追跡済みの機密ファイルです。リポジトリから消して履歴も書き換えるか、本当に安全なら --allow-secrets を付けてください。すでにpush済みなら、その秘密は失効・ローテーションしてください。",
+            "This is a tracked secret file. Remove it from the repository and rewrite history, or pass --allow-secrets if it is really safe. If it was already pushed, revoke/rotate the secret.",
+        ),
+        "secret_hint_value" => (
+            "値そのものを消して、環境変数などに移してください。本物の秘密なら失効・ローテーションもしてください。本当に安全なら --allow-secrets を付けられます。",
+            "Remove the value itself and move it to an environment variable or similar. If it is a real secret, revoke/rotate it too. Pass --allow-secrets only if it is really safe.",
+        ),
+        "secret_hint_message" => (
+            "コミットメッセージ／ブランチ名／リポジトリ名に秘密っぽい文字列が入っています。名前やメッセージを変えてください（コミット済みなら履歴の書き換えが必要です）。",
+            "A commit message, branch name or repository name contains something secret-shaped. Rename it or edit the message (rewriting history if already committed).",
+        ),
+        "secret_hint_file" => (
+            "そのファイルを .gitignore に入れて `sgit unstage <file>` で外すか、削除してください。本当に安全なら --allow-secrets を付けられます。",
+            "Add the file to .gitignore and unstage it with `sgit unstage <file>`, or delete it. Pass --allow-secrets only if it is really safe.",
+        ),
+        "secret_hint_too_large" => (
+            "大きすぎて全部チェックできないので止めました。ファイルを分割するか、.gitignore に入れてください。",
+            "Stopped because this is too large to check completely. Split the file or add it to .gitignore.",
+        ),
+        "allow_secrets_warning" => (
+            "警告: --allow-secrets により秘密情報チェックを上書きして進めます。",
+            "Warning: proceeding with --allow-secrets, overriding the secret check.",
+        ),
+        "unmerged" => (
+            "マージコンフリクトが未解決です。コンフリクトを直して `sgit add <file>` で解決済みにしてから、もう一度実行してください。",
+            "There are unresolved merge conflicts. Fix the conflicts, mark them resolved with `sgit add <file>`, then run this again.",
+        ),
+        "conflicted" => ("コンフリクト中", "Conflicted"),
+        "init_confirm" => (
+            "この内容でGitHubにリポジトリを作りますか？ [Y/n] ",
+            "Create this GitHub repository? [Y/n] ",
+        ),
+        "init_confirm_public" => (
+            "公開（public）リポジトリとして作ります。誰でも見られます。いいですか？ [y/N] ",
+            "Create this as a public repository? Anyone will be able to see it. [y/N] ",
+        ),
+        "init_repo" => ("リポジトリ", "Repository"),
+        "init_visibility" => ("公開範囲", "Visibility"),
+        "init_account" => ("ghアカウント", "gh account"),
+        "init_root" => ("対象フォルダ", "Folder"),
+        "init_root_warning" => (
+            "注意: 今いるフォルダではなく、リポジトリのルートが対象です。",
+            "Note: the repository root, not the current folder, is the target.",
+        ),
+        "init_created_not_pushed" => (
+            "リポジトリは作りましたが、pushは止めました。",
+            "The repository was created, but the push was stopped.",
+        ),
+        "behind_hint" => (
+            "リモートの方が進んでいます。`sgit pull` してください。",
+            "The remote is ahead. Run `sgit pull`.",
+        ),
+        "untracked_not_shown" => (
+            "未追跡ファイルは差分に含まれません",
+            "Untracked files are not included in the diff",
+        ),
+        "push_destination_unverified" => (
+            "push先を確認できなかったので止めました（ネットワークや認証を確認してください）。",
+            "Stopped because the push destination could not be verified (check network/auth).",
+        ),
         "git_failed" => ("gitが失敗しました", "git failed"),
         "gh_failed" => ("ghが失敗しました", "gh failed"),
         _ => ("", ""),

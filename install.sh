@@ -100,9 +100,25 @@ echo "sgitをダウンロード中..."
 download "$base_url/$asset" "$tmp/$asset"
 
 # チェックサム: あれば必ず照合し、不一致は中止。旧リリースには
-# SHA256SUMS がないため、その場合は警告して続行する（GitHubへの
-# HTTPS接続自体は検証済み。理由は SECURITY-FIXES.md）。
-if download "$base_url/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null; then
+# SHA256SUMS がない（404）ため、その場合だけ警告して続行する
+# （GitHubへのHTTPS接続自体は検証済み。理由は SECURITY-FIXES.md）。
+# 404以外の失敗（5xx・ネットワーク・TLS等）は「ない」とは言えない
+# ので中止する。
+checksum_status="$(curl -sSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  --connect-timeout 10 --max-time 60 \
+  -o "$tmp/SHA256SUMS" -w '%{http_code}' "$base_url/SHA256SUMS" 2>/dev/null)" || checksum_status="000"
+case "$checksum_status" in
+  200) ;;
+  404)
+    echo "警告: SHA256SUMSが見つかりません（旧リリース）。チェックサム照合なしで続行します" >&2
+    rm -f "$tmp/SHA256SUMS"
+    ;;
+  *)
+    echo "SHA256SUMSの取得に失敗しました（HTTP $checksum_status）。中止します" >&2
+    exit 1
+    ;;
+esac
+if [ -f "$tmp/SHA256SUMS" ]; then
   expected="$(awk -v a="$asset" '$2 == a || $2 == "*" a {print $1}' "$tmp/SHA256SUMS" | head -n 1)"
   case "$expected" in
     *[!0-9a-f]*|'')
@@ -127,8 +143,6 @@ if download "$base_url/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null; then
     exit 1
   fi
   echo "チェックサムOK"
-else
-  echo "警告: SHA256SUMSが見つかりません（旧リリース）。チェックサム照合なしで続行します" >&2
 fi
 
 # tarの中身は想定ファイルだけ。絶対パス・..・symlink等は展開前に止める。
@@ -168,7 +182,9 @@ if [ -d "$bin_dir/sgit" ]; then
   echo "$bin_dir/sgit はディレクトリです" >&2
   exit 1
 fi
-staging="$bin_dir/.sgit.tmp.$$"
+# stagingは予測できない名前で作る（mktemp）。既存ファイルや
+# symlinkを踏まない。
+staging="$(mktemp "$bin_dir/.sgit.tmp.XXXXXX")"
 trap 'rm -rf "$tmp"; rm -f "$staging"' EXIT INT TERM
 cp "$tmp/extract/sgit" "$staging"
 chmod 755 "$staging"

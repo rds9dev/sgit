@@ -5,6 +5,7 @@ mod scan;
 mod text;
 
 use scan::Finding;
+use std::cell::Cell;
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::{Command, ExitCode};
 use text::Lang;
@@ -36,6 +37,10 @@ struct Ctx {
     opts: Opts,
     color: bool,
     command: String,
+    /// Set when --allow-secrets actually overrode a finding, so the
+    /// success output can leave a trace of the override.
+    allow_used: Cell<bool>,
+    allow_bypassed: Cell<usize>,
 }
 
 impl Ctx {
@@ -45,14 +50,14 @@ impl Ctx {
     fn fail_code(&self, code: u8, error_code: &str, msg: &str) -> ExitCode {
         if self.opts.json {
             println!(
-                "{{\"ok\":false,\"command\":{},\"error\":{},\"error_code\":{},\"exit_code\":{}}}",
+                "{{\"ok\":false,\"command\":{},\"blocked\":false,\"error\":{},\"error_code\":{},\"exit_code\":{}}}",
                 out::json_str(&self.command),
-                out::json_str(msg),
+                out::json_str(&out::clean(msg)),
                 out::json_str(error_code),
                 code
             );
         } else {
-            eprintln!("{} {}", out::red(self.color, "error:"), out::sanitize(msg));
+            eprintln!("{} {}", out::red(self.color, "error:"), out::clean(msg));
         }
         ExitCode::from(code)
     }
@@ -72,8 +77,8 @@ impl Ctx {
     fn print_findings(&self, findings: &[Finding]) {
         for f in findings {
             let where_ = match f.line {
-                Some(n) => format!("{}:{n}", out::sanitize(&f.file)),
-                None => out::sanitize(&f.file),
+                Some(n) => format!("{}:{n}", out::clean(&f.file)),
+                None => out::clean(&f.file),
             };
             println!(
                 "  {} {} ({})",
@@ -90,7 +95,7 @@ impl Ctx {
                 let line = f.line.map(|n| n.to_string()).unwrap_or_else(|| "null".into());
                 format!(
                     "{{\"file\":{},\"line\":{},\"kind\":{}}}",
-                    out::json_str(&f.file),
+                    out::json_str(&out::clean(&f.file)),
                     line,
                     out::json_str(f.kind)
                 )
@@ -99,18 +104,82 @@ impl Ctx {
         format!("[{}]", items.join(","))
     }
     fn blocked(&self, findings: &[Finding]) -> ExitCode {
+        self.blocked_extra(findings, None)
+    }
+    fn blocked_extra(&self, findings: &[Finding], extra_json: Option<&str>) -> ExitCode {
         if self.opts.json {
             println!(
-                "{{\"ok\":false,\"command\":{},\"blocked\":\"secret\",\"error_code\":\"secret_blocked\",\"findings\":{},\"exit_code\":3}}",
+                "{{\"ok\":false,\"command\":{},\"blocked\":true,\"error\":{},\"error_code\":\"secret_blocked\",\"findings\":{},\"exit_code\":3{}}}",
                 out::json_str(&self.command),
-                self.findings_json(findings)
+                out::json_str(self.t("secret_blocked")),
+                self.findings_json(findings),
+                extra_json.map(|e| format!(",{e}")).unwrap_or_default()
             );
         } else {
             eprintln!("{}", out::red(self.color, self.t("secret_blocked")));
             self.print_findings(findings);
-            eprintln!("{}", self.t("secret_hint"));
+            for hint in self.blocked_hints(findings) {
+                eprintln!("{hint}");
+            }
         }
         ExitCode::from(3)
+    }
+    /// Guidance depends on what was found: a tracked file, a value,
+    /// a message/name, or something too large to scan.
+    fn blocked_hints(&self, findings: &[Finding]) -> Vec<&'static str> {
+        let mut hints: Vec<&'static str> = Vec::new();
+        let mut push = |key: &'static str| {
+            let hint = self.t(key);
+            if !hints.contains(&hint) {
+                hints.push(hint);
+            }
+        };
+        for f in findings {
+            match f.kind {
+                "tracked_secret" => push("secret_hint_tracked"),
+                "secret_file" => push("secret_hint_file"),
+                "scan_too_large" => push("secret_hint_too_large"),
+                "scan_failed" => push("secret_hint_value"),
+                _ => {
+                    if f.file.starts_with('(') || f.file.contains(" message") {
+                        push("secret_hint_message");
+                    } else {
+                        push("secret_hint_value");
+                    }
+                }
+            }
+        }
+        if hints.is_empty() {
+            hints.push(self.t("secret_hint"));
+        }
+        hints
+    }
+    /// --allow-secrets override: warn on stderr (JSON on stdout
+    /// stays clean) and remember it for the success output.
+    fn warn_allow(&self, findings: &[Finding]) {
+        if findings.is_empty() {
+            return;
+        }
+        let first = !self.allow_used.get();
+        self.allow_used.set(true);
+        self.allow_bypassed
+            .set(self.allow_bypassed.get() + findings.len());
+        if first {
+            eprintln!(
+                "{}",
+                out::yellow(self.color, self.t("allow_secrets_warning"))
+            );
+            if !self.opts.json {
+                self.print_findings(findings);
+            }
+        }
+    }
+    fn allow_json(&self) -> String {
+        format!(
+            "\"allow_secrets\":{},\"secret_findings_bypassed\":{}",
+            self.opts.allow_secrets,
+            self.allow_bypassed.get()
+        )
     }
     fn scan_error(&self, e: &str) -> ExitCode {
         if e == git::TOO_LARGE {
@@ -120,26 +189,57 @@ impl Ctx {
                 kind: "scan_too_large",
             }]);
         }
-        self.fail_code(3, "scan_failed", &format!("{}: {e}", self.t("scan_failed")))
+        if e == git::DETACHED {
+            return self.fail_code(1, "detached_head", self.t("detached_head"));
+        }
+        if let Some(detail) = e.strip_prefix(git::DESTINATION_UNVERIFIED) {
+            return self.fail_code(
+                1,
+                "destination_unverified",
+                &format!("{}: {detail}", self.t("push_destination_unverified")),
+            );
+        }
+        // A git/scan failure is a failure (1), not a secret block
+        // (3). It still stops the operation: fail closed.
+        self.fail_code(1, "scan_failed", &format!("{}: {e}", self.t("scan_failed")))
     }
-    /// Only --yes skips confirmation. Without a terminal, needing
-    /// confirmation is an error, never an implicit yes.
+    fn check_unmerged(&self) -> Result<(), ExitCode> {
+        match git::unmerged_files() {
+            Ok(files) if files.is_empty() => Ok(()),
+            Ok(files) => Err(self.fail_code(
+                1,
+                "unmerged_conflicts",
+                &format!("{} ({})", self.t("unmerged"), files.join(", ")),
+            )),
+            Err(e) => Err(
+                self.fail_code(1, "git_failed", &format!("{}: {e}", self.t("git_failed")))
+            ),
+        }
+    }
+    /// Only --yes skips confirmation. --json never prompts (the
+    /// JSON on stdout must stay parseable), and neither stdin nor
+    /// stdout being a non-terminal can confirm. The prompt goes to
+    /// stderr. Needing confirmation without a terminal is an
+    /// error, never an implicit yes.
     fn confirm(&self, prompt: &str) -> Result<bool, ExitCode> {
+        self.confirm_default(prompt, true)
+    }
+    fn confirm_default(&self, prompt: &str, default_yes: bool) -> Result<bool, ExitCode> {
         if self.opts.yes {
             return Ok(true);
         }
-        if !std::io::stdin().is_terminal() {
+        if self.opts.json
+            || !std::io::stdin().is_terminal()
+            || !std::io::stdout().is_terminal()
+        {
             return Err(self.fail_code(2, "confirmation_required", self.t("need_yes")));
         }
-        print!("{prompt}");
-        let _ = std::io::stdout().flush();
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
         let mut line = String::new();
         match std::io::stdin().lock().read_line(&mut line) {
             Ok(0) => Ok(false),
-            Ok(_) => {
-                let answer = line.trim().to_lowercase();
-                Ok(answer.is_empty() || answer == "y" || answer == "yes")
-            }
+            Ok(_) => Ok(parse_confirm_answer(&line, default_yes)),
             Err(_) => Ok(false),
         }
     }
@@ -151,7 +251,7 @@ impl Ctx {
         };
         if self.opts.json {
             println!(
-                "{{\"ok\":false,\"command\":{},\"error\":{},\"error_code\":\"cancelled\",\"exit_code\":1}}",
+                "{{\"ok\":false,\"command\":{},\"blocked\":false,\"error\":{},\"error_code\":\"cancelled\",\"exit_code\":1}}",
                 out::json_str(&self.command),
                 out::json_str(msg)
             );
@@ -161,22 +261,31 @@ impl Ctx {
         ExitCode::from(1)
     }
     fn ask(&self, prompt: &str) -> String {
-        print!("{prompt}");
-        let _ = std::io::stdout().flush();
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
         let mut line = String::new();
         let _ = std::io::stdin().lock().read_line(&mut line);
         line.trim().to_string()
     }
     fn scan_message(&self, label: &str, text: &str) -> Result<(), ExitCode> {
-        if self.opts.allow_secrets {
-            return Ok(());
-        }
         let findings = scan::scan_text(text, label);
         if findings.is_empty() {
+            Ok(())
+        } else if self.opts.allow_secrets {
+            self.warn_allow(&findings);
             Ok(())
         } else {
             Err(self.blocked(&findings))
         }
+    }
+}
+
+fn parse_confirm_answer(line: &str, default_yes: bool) -> bool {
+    let answer = line.trim().to_lowercase();
+    if answer.is_empty() {
+        default_yes
+    } else {
+        answer == "y" || answer == "yes"
     }
 }
 
@@ -267,7 +376,7 @@ fn validate(ctx: &Ctx, positional: &[String]) -> Result<(), ExitCode> {
         "push" => (0, &["allow-secrets"]),
         "log" => (0, &["count"]),
         "diff" => (0, &["staged"]),
-        "branch" => (2, &["delete"]),
+        "branch" => (2, &["delete", "allow-secrets"]),
         "init" => (
             1,
             &["allow-secrets", "public", "private", "push", "description"],
@@ -304,6 +413,9 @@ fn validate(ctx: &Ctx, positional: &[String]) -> Result<(), ExitCode> {
             ctx.command
         )));
     }
+    if ctx.command == "init" && o.public && o.private {
+        return Err(ctx.usage("--public and --private cannot be used together"));
+    }
     if positional.len() > max_pos {
         return Err(ctx.usage(&format!(
             "too many arguments for {}: {}",
@@ -330,7 +442,7 @@ sgit - gitをもっと分かりやすく。秘密情報の誤pushも止めます
   sgit diff [--staged]    差分を見る
   sgit branch [name]      一覧、または切り替え（なければ作る）
   sgit branch switch|create|delete <name>
-  sgit init [name]        GitHubにリポジトリ作成（非公開がデフォルト、--publicで公開、--pushでpushも）
+  sgit init [name]        GitHubにリポジトリ作成（非公開がデフォルト、--publicで公開、--pushでpushも。作成前に確認あり）
   sgit pr [list|create]   Pull Request
   sgit issue [list|create] Issue
   sgit setting [lang ja|en] 設定
@@ -342,7 +454,7 @@ sgit - gitをもっと分かりやすく。秘密情報の誤pushも止めます
   --dry-run        goの予行演習（何も変更しない）
   --lang ja|en     表示言語
 
-秘密情報チェックは、ステージ済みの変更だけでなく、push待ちの全コミット（追加行・ファイル名・コミットメッセージ）に対して行います。
+秘密情報チェックは、ステージ済みの変更だけでなく、push待ちの全コミット（追加行・ファイル名・コミットメッセージ）とブランチ名に対して行います。push先はls-remoteで確認し、食い違えば全履歴をチェックします。分割・符号化された秘密や未知形式は検出できません。
 "
         .to_string(),
         Lang::En => "\
@@ -359,7 +471,7 @@ Usage:
   sgit diff [--staged]    show diff
   sgit branch [name]      list, or switch (creating it if needed)
   sgit branch switch|create|delete <name>
-  sgit init [name]        create a GitHub repo (private by default, --public to publish, --push to also push)
+  sgit init [name]        create a GitHub repo (private by default, --public to publish, --push to also push; confirms first)
   sgit pr [list|create]   pull requests
   sgit issue [list|create] issues
   sgit setting [lang ja|en] settings
@@ -371,10 +483,16 @@ Common options:
   --dry-run        rehearse `go` without changing anything
   --lang ja|en     display language
 
-The secret check covers staged changes and every unpushed commit (added lines, file names and commit messages).
+The secret check covers staged changes, every unpushed commit (added lines, file names and commit messages) and the branch name. The push destination is verified with ls-remote; on any mismatch the whole history is scanned. Split or encoded secrets and unknown formats cannot be detected.
 "
         .to_string(),
     }
+}
+
+/// JSON file lists are masked like every other output: a file
+/// named after a token must not leak through status/add JSON.
+fn masked_json_list(items: &[String]) -> String {
+    out::json_list(&items.iter().map(|f| out::clean(f)).collect::<Vec<_>>())
 }
 
 fn staged_findings(ctx: &Ctx) -> Result<Vec<Finding>, ExitCode> {
@@ -387,7 +505,7 @@ fn staged_findings(ctx: &Ctx) -> Result<Vec<Finding>, ExitCode> {
     run().map_err(|e| ctx.scan_error(&e))
 }
 
-fn unpushed_findings(ctx: &Ctx) -> Result<Vec<Finding>, ExitCode> {
+fn unpushed_findings(ctx: &Ctx) -> Result<(Vec<Finding>, git::PushPlan), ExitCode> {
     git::scan_unpushed().map_err(|e| ctx.scan_error(&e))
 }
 
@@ -406,6 +524,16 @@ fn cmd_status(ctx: &Ctx) -> ExitCode {
     let (ahead, behind) = match git::ahead_behind() {
         Ok(v) => v,
         Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
+    // Without an upstream, ahead/behind is unknown; fall back to the
+    // local remote-tracking estimate for display.
+    let ahead = if ahead == 0 {
+        match git::unpushed_commits_local() {
+            Ok(v) => v.len(),
+            Err(_) => ahead,
+        }
+    } else {
+        ahead
     };
     let tracked = match git::tracked_files() {
         Ok(v) => v,
@@ -427,18 +555,23 @@ fn cmd_status(ctx: &Ctx) -> ExitCode {
         .map(|e| e.path.clone())
         .collect();
     let tracked_secrets = scan::scan_file_names(&tracked, "tracked_secret");
+    let conflicted = match git::unmerged_files() {
+        Ok(v) => v,
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
     let detached = branch.is_empty();
     if ctx.opts.json {
         println!(
-            "{{\"ok\":true,\"command\":\"status\",\"branch\":{},\"detached\":{},\"ahead\":{},\"behind\":{},\"staged\":{},\"unstaged\":{},\"untracked\":{},\"tracked_secrets\":{}}}",
-            out::json_str(&branch),
+            "{{\"ok\":true,\"command\":\"status\",\"branch\":{},\"detached\":{},\"ahead\":{},\"behind\":{},\"staged\":{},\"unstaged\":{},\"untracked\":{},\"conflicted\":{},\"tracked_secrets\":{}}}",
+            out::json_str(&out::clean(&branch)),
             detached,
             ahead,
             behind,
-            out::json_list(&staged),
-            out::json_list(&unstaged),
-            out::json_list(&untracked),
-            out::json_list(&tracked_secrets.iter().map(|f| f.file.clone()).collect::<Vec<_>>()),
+            masked_json_list(&staged),
+            masked_json_list(&unstaged),
+            masked_json_list(&untracked),
+            masked_json_list(&conflicted),
+            masked_json_list(&tracked_secrets.iter().map(|f| f.file.clone()).collect::<Vec<_>>()),
         );
         return ExitCode::SUCCESS;
     }
@@ -447,7 +580,12 @@ fn cmd_status(ctx: &Ctx) -> ExitCode {
         out::bold(ctx.color, ctx.t("branch")),
         out::cyan(
             ctx.color,
-            if detached { "(detached HEAD)" } else { &branch }
+            if detached {
+                "(detached HEAD)".to_string()
+            } else {
+                out::clean(&branch)
+            }
+            .as_str(),
         )
     );
     if ahead > 0 {
@@ -467,9 +605,16 @@ fn cmd_status(ctx: &Ctx) -> ExitCode {
         if !files.is_empty() {
             println!("\n{}", out::bold(ctx.color, ctx.t(label)));
             for f in files {
-                println!("  {}", out::paint(ctx.color, color, &out::sanitize(f)));
+                println!("  {}", out::paint(ctx.color, color, &out::clean(f)));
             }
         }
+    }
+    if !conflicted.is_empty() {
+        println!("\n{}", out::red(ctx.color, ctx.t("conflicted")));
+        for f in &conflicted {
+            println!("  {}", out::clean(f));
+        }
+        println!("{}", ctx.t("unmerged"));
     }
     if !tracked_secrets.is_empty() {
         println!("\n{}", out::red(ctx.color, ctx.t("tracked_secret")));
@@ -480,9 +625,9 @@ fn cmd_status(ctx: &Ctx) -> ExitCode {
 
 /// Resolve user paths against the current directory so commands still
 /// work from a subdirectory while git runs at the repository root.
-fn absolute_paths(paths: &[String]) -> Vec<String> {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    paths
+fn absolute_paths(paths: &[String]) -> Result<Vec<String>, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+    Ok(paths
         .iter()
         .map(|p| {
             let path = std::path::Path::new(p);
@@ -492,17 +637,27 @@ fn absolute_paths(paths: &[String]) -> Vec<String> {
                 cwd.join(path).to_string_lossy().to_string()
             }
         })
-        .collect()
+        .collect())
 }
 
 fn cmd_add(ctx: &Ctx, paths: &[String]) -> ExitCode {
     if let Err(code) = ctx.require_repo() {
         return code;
     }
+    if paths.is_empty() {
+        // `add -A` during a merge conflict would mark every
+        // conflict resolved without looking at it.
+        if let Err(code) = ctx.check_unmerged() {
+            return code;
+        }
+    }
     let result = if paths.is_empty() {
         git::out(&["add", "-A"])
     } else {
-        let absolute = absolute_paths(paths);
+        let absolute = match absolute_paths(paths) {
+            Ok(v) => v,
+            Err(e) => return ctx.fail_code(1, "git_failed", &e),
+        };
         let mut args = vec!["--literal-pathspecs", "add", "--"];
         args.extend(absolute.iter().map(|s| s.as_str()));
         git::out(&args)
@@ -522,7 +677,7 @@ fn cmd_add(ctx: &Ctx, paths: &[String]) -> ExitCode {
     if ctx.opts.json {
         println!(
             "{{\"ok\":true,\"command\":\"add\",\"staged\":{},\"blocked\":{},\"findings\":{}}}",
-            out::json_list(&staged),
+            masked_json_list(&staged),
             blocked,
             ctx.findings_json(&findings)
         );
@@ -539,12 +694,14 @@ fn cmd_add(ctx: &Ctx, paths: &[String]) -> ExitCode {
             )
         );
         for f in &staged {
-            println!("  {}", out::green(ctx.color, &out::sanitize(f)));
+            println!("  {}", out::green(ctx.color, &out::clean(f)));
         }
         if blocked {
             println!("{}", out::yellow(ctx.color, ctx.t("secret_blocked")));
             ctx.print_findings(&findings);
-            println!("{}", ctx.t("secret_hint"));
+            for hint in ctx.blocked_hints(&findings) {
+                println!("{hint}");
+            }
         }
     }
     ExitCode::SUCCESS
@@ -558,11 +715,18 @@ fn cmd_unstage(ctx: &Ctx, paths: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
     };
-    let result = if git::has_head() {
+    let has_head = match git::has_head() {
+        Ok(v) => v,
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
+    let result = if has_head {
         if paths.is_empty() {
             git::out(&["restore", "--staged", "--", "."])
         } else {
-            let absolute = absolute_paths(paths);
+            let absolute = match absolute_paths(paths) {
+            Ok(v) => v,
+            Err(e) => return ctx.fail_code(1, "git_failed", &e),
+        };
             let mut args = vec!["--literal-pathspecs", "restore", "--staged", "--"];
             args.extend(absolute.iter().map(|s| s.as_str()));
             git::out(&args)
@@ -570,7 +734,10 @@ fn cmd_unstage(ctx: &Ctx, paths: &[String]) -> ExitCode {
     } else if paths.is_empty() {
         git::out(&["rm", "--cached", "-r", "--ignore-unmatch", "--", "."])
     } else {
-        let absolute = absolute_paths(paths);
+        let absolute = match absolute_paths(paths) {
+            Ok(v) => v,
+            Err(e) => return ctx.fail_code(1, "git_failed", &e),
+        };
         let mut args = vec![
             "--literal-pathspecs",
             "rm",
@@ -585,7 +752,10 @@ fn cmd_unstage(ctx: &Ctx, paths: &[String]) -> ExitCode {
     if let Err(e) = result {
         return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")));
     }
-    let after = git::staged_files().unwrap_or_default();
+    let after = match git::staged_files() {
+        Ok(v) => v,
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
     let unstaged: Vec<String> = before
         .iter()
         .filter(|f| !after.contains(f))
@@ -594,13 +764,13 @@ fn cmd_unstage(ctx: &Ctx, paths: &[String]) -> ExitCode {
     if ctx.opts.json {
         println!(
             "{{\"ok\":true,\"command\":\"unstage\",\"unstaged\":{},\"staged\":{}}}",
-            out::json_list(&unstaged),
-            out::json_list(&after)
+            masked_json_list(&unstaged),
+            masked_json_list(&after)
         );
     } else {
         println!("{}", out::green(ctx.color, ctx.t("unstaged_files")));
         for f in &unstaged {
-            println!("  {}", out::sanitize(f));
+            println!("  {}", out::clean(f));
         }
     }
     ExitCode::SUCCESS
@@ -618,19 +788,24 @@ enum PushOutcome {
     NoRemote,
 }
 
-fn do_push(ctx: &Ctx) -> Result<PushOutcome, ExitCode> {
-    if !git::has_origin() {
-        return Ok(PushOutcome::NoRemote);
+/// Push exactly the SHA that was scanned (plan.head), never
+/// whatever HEAD happens to point at by now.
+fn do_push(ctx: &Ctx, plan: &git::PushPlan) -> Result<PushOutcome, ExitCode> {
+    match git::has_origin() {
+        Ok(true) => {}
+        Ok(false) => return Ok(PushOutcome::NoRemote),
+        Err(e) => {
+            return Err(
+                ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")))
+            )
+        }
     }
-    let branch = git::branch().map_err(|e| {
+    let refspec = format!("{}:refs/heads/{}", plan.head, plan.branch);
+    let expected_upstream = format!("refs/remotes/origin/{}", plan.branch);
+    let upstream = git::upstream_ref().map_err(|e| {
         ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")))
     })?;
-    if branch.is_empty() || !git::valid_branch_name(&branch) {
-        return Err(ctx.fail_code(1, "detached_head", ctx.t("detached_head")));
-    }
-    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let expected_upstream = format!("refs/remotes/origin/{branch}");
-    let result = if git::upstream_ref().as_deref() == Some(expected_upstream.as_str()) {
+    let result = if upstream.as_deref() == Some(expected_upstream.as_str()) {
         git::out(&["push", "origin", &refspec])
     } else {
         git::out(&["push", "-u", "origin", &refspec])
@@ -641,6 +816,9 @@ fn do_push(ctx: &Ctx) -> Result<PushOutcome, ExitCode> {
 
 fn cmd_commit(ctx: &Ctx) -> ExitCode {
     if let Err(code) = ctx.require_repo() {
+        return code;
+    }
+    if let Err(code) = ctx.check_unmerged() {
         return code;
     }
     let Some(message) = ctx.opts.message.clone() else {
@@ -658,22 +836,27 @@ fn cmd_commit(ctx: &Ctx) -> ExitCode {
         Ok(v) => v,
         Err(code) => return code,
     };
-    if !findings.is_empty() && !ctx.opts.allow_secrets {
-        return ctx.blocked(&findings);
+    if !findings.is_empty() {
+        if ctx.opts.allow_secrets {
+            ctx.warn_allow(&findings);
+        } else {
+            return ctx.blocked(&findings);
+        }
     }
     match do_commit(ctx, &message) {
         Ok(hash) => {
             if ctx.opts.json {
                 println!(
-                    "{{\"ok\":true,\"command\":\"commit\",\"commit\":{},\"message\":{}}}",
+                    "{{\"ok\":true,\"command\":\"commit\",\"commit\":{},\"message\":{},\"blocked\":false,{}}}",
                     out::json_str(&hash),
-                    out::json_str(&message)
+                    out::json_str(&out::clean(&message)),
+                    ctx.allow_json()
                 );
             } else {
                 println!(
                     "{} {hash} {}",
                     out::green(ctx.color, ctx.t("committed")),
-                    out::sanitize(&message)
+                    out::clean(&message)
                 );
             }
             ExitCode::SUCCESS
@@ -686,20 +869,70 @@ fn cmd_push(ctx: &Ctx) -> ExitCode {
     if let Err(code) = ctx.require_repo() {
         return code;
     }
-    if !git::has_origin() {
-        return ctx.fail_code(4, "no_remote", ctx.t("no_remote"));
+    if let Err(code) = ctx.check_unmerged() {
+        return code;
     }
-    let findings = match unpushed_findings(ctx) {
+    match git::has_origin() {
+        Ok(true) => {}
+        Ok(false) => return ctx.fail_code(4, "no_remote", ctx.t("no_remote")),
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    }
+    match git::has_head() {
+        Ok(true) => {}
+        Ok(false) => return ctx.fail_code(2, "need_commit", ctx.t("need_commit")),
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    }
+    // Verified against the actual push destination (ls-remote);
+    // an unverifiable destination stops the push.
+    let (findings, plan) = match unpushed_findings(ctx) {
         Ok(v) => v,
         Err(code) => return code,
     };
-    if !findings.is_empty() && !ctx.opts.allow_secrets {
-        return ctx.blocked(&findings);
+    if plan.commits.is_empty() {
+        // Already up to date: nothing would be sent, so findings
+        // (e.g. a tracked secret file already on the remote) are a
+        // warning, not a block.
+        if ctx.opts.json {
+            println!(
+                "{{\"ok\":true,\"command\":\"push\",\"pushed\":false,\"up_to_date\":true,\"branch\":{},\"commit\":{},\"blocked\":false,\"findings\":{}, {}}}",
+                out::json_str(&out::clean(&plan.branch)),
+                out::json_str(&plan.head),
+                ctx.findings_json(&findings),
+                ctx.allow_json()
+            );
+        } else {
+            println!("{}", out::green(ctx.color, ctx.t("no_changes")));
+            if !findings.is_empty() {
+                ctx.print_findings(&findings);
+                for hint in ctx.blocked_hints(&findings) {
+                    println!("{hint}");
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
     }
-    match do_push(ctx) {
+    if !findings.is_empty() {
+        if ctx.opts.allow_secrets {
+            ctx.warn_allow(&findings);
+        } else {
+            return ctx.blocked(&findings);
+        }
+    }
+    match do_push(ctx, &plan) {
         Ok(PushOutcome::Pushed) => {
             if ctx.opts.json {
-                println!("{{\"ok\":true,\"command\":\"push\",\"pushed\":true}}");
+                println!(
+                    "{{\"ok\":true,\"command\":\"push\",\"pushed\":true,\"branch\":{},\"commit\":{},\"destination_verified\":{},\"full_history_scanned\":{},\"remote_sha_before\":{},\"blocked\":false,{}}}",
+                    out::json_str(&out::clean(&plan.branch)),
+                    out::json_str(&plan.head),
+                    plan.verified,
+                    plan.full_history,
+                    plan.remote_sha
+                        .as_ref()
+                        .map(|sha| out::json_str(sha))
+                        .unwrap_or_else(|| "null".to_string()),
+                    ctx.allow_json()
+                );
             } else {
                 println!("{}", out::green(ctx.color, ctx.t("pushed")));
             }
@@ -726,10 +959,10 @@ fn cmd_pull(ctx: &Ctx) -> ExitCode {
             if ctx.opts.json {
                 println!(
                     "{{\"ok\":true,\"command\":\"pull\",\"output\":{}}}",
-                    out::json_str(text.trim())
+                    out::json_str(&out::clean(text.trim()))
                 );
             } else {
-                print!("{}", out::sanitize(&text));
+                print!("{}", out::clean(&text));
                 println!("{}", out::green(ctx.color, ctx.t("pulled")));
             }
             ExitCode::SUCCESS
@@ -762,8 +995,8 @@ fn cmd_log(ctx: &Ctx) -> ExitCode {
                     "{{\"id\":{},\"date\":{},\"author\":{},\"subject\":{}}}",
                     out::json_str(p.next().unwrap_or("")),
                     out::json_str(p.next().unwrap_or("")),
-                    out::json_str(p.next().unwrap_or("")),
-                    out::json_str(p.next().unwrap_or(""))
+                    out::json_str(&out::clean(p.next().unwrap_or(""))),
+                    out::json_str(&out::clean(p.next().unwrap_or("")))
                 )
             })
             .collect();
@@ -783,8 +1016,8 @@ fn cmd_log(ctx: &Ctx) -> ExitCode {
             "{} {} {} {}",
             out::yellow(ctx.color, id),
             out::cyan(ctx.color, date),
-            out::sanitize(author),
-            out::sanitize(subject)
+            out::clean(author),
+            out::clean(subject)
         );
     }
     ExitCode::SUCCESS
@@ -805,16 +1038,41 @@ fn cmd_diff(ctx: &Ctx) -> ExitCode {
         Ok(v) => v,
         Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
     };
+    let untracked: Vec<String> = match git::status_entries() {
+        Ok(entries) => entries
+            .iter()
+            .filter(|e| e.index == '?')
+            .map(|e| e.path.clone())
+            .collect(),
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
     if ctx.opts.json {
+        // JSON diff goes to scripts/agents: mask secret shapes and
+        // strip escape sequences. The human terminal diff below is
+        // the user's own working tree and stays readable.
         println!(
-            "{{\"ok\":true,\"command\":\"diff\",\"staged\":{},\"diff\":{}}}",
+            "{{\"ok\":true,\"command\":\"diff\",\"staged\":{},\"diff\":{},\"untracked_count\":{},\"untracked\":{}}}",
             ctx.opts.staged,
-            out::json_str(&text)
+            out::json_str(&out::clean(&text)),
+            untracked.len(),
+            masked_json_list(&untracked)
         );
-    } else if text.is_empty() {
-        println!("{}", ctx.t("no_changes"));
     } else {
-        print!("{text}");
+        if text.is_empty() {
+            println!("{}", ctx.t("no_changes"));
+        } else {
+            print!("{}", out::sanitize_keep_color(&text));
+        }
+        if !untracked.is_empty() {
+            println!(
+                "{}: {}",
+                ctx.t("untracked_not_shown"),
+                untracked.len()
+            );
+            for f in &untracked {
+                println!("  {}", out::clean(f));
+            }
+        }
     }
     ExitCode::SUCCESS
 }
@@ -822,28 +1080,29 @@ fn cmd_diff(ctx: &Ctx) -> ExitCode {
 fn branch_result(ctx: &Ctx, name: &str, created: bool, deleted: bool) -> ExitCode {
     if ctx.opts.json {
         println!(
-            "{{\"ok\":true,\"command\":\"branch\",\"branch\":{},\"created\":{},\"deleted\":{}}}",
-            out::json_str(name),
+            "{{\"ok\":true,\"command\":\"branch\",\"branch\":{},\"created\":{},\"deleted\":{},\"blocked\":false,{}}}",
+            out::json_str(&out::clean(name)),
             created,
-            deleted
+            deleted,
+            ctx.allow_json()
         );
     } else if deleted {
         println!(
             "{} {}",
             out::green(ctx.color, ctx.t("deleted_branch")),
-            out::sanitize(name)
+            out::clean(name)
         );
     } else if created {
         println!(
             "{} {}",
             out::green(ctx.color, ctx.t("switched")),
-            out::sanitize(name)
+            out::clean(name)
         );
     } else {
         println!(
             "{} {}",
             out::green(ctx.color, ctx.t("switched_existing")),
-            out::sanitize(name)
+            out::clean(name)
         );
     }
     ExitCode::SUCCESS
@@ -884,9 +1143,11 @@ fn cmd_branch(ctx: &Ctx, args: &[String]) -> ExitCode {
         if ctx.opts.json {
             println!(
                 "{{\"ok\":true,\"command\":\"branch\",\"current\":{},\"detached\":{},\"branches\":{}}}",
-                out::json_str(&current),
+                out::json_str(&out::clean(&current)),
                 current.is_empty(),
-                out::json_list(&branches)
+                out::json_list(
+                    &branches.iter().map(|b| out::clean(b)).collect::<Vec<_>>()
+                )
             );
         } else {
             if current.is_empty() {
@@ -897,10 +1158,10 @@ fn cmd_branch(ctx: &Ctx, args: &[String]) -> ExitCode {
                     println!(
                         "{} {}",
                         out::green(ctx.color, "*"),
-                        out::bold(ctx.color, &out::sanitize(b))
+                        out::bold(ctx.color, &out::clean(b))
                     );
                 } else {
-                    println!("  {}", out::sanitize(b));
+                    println!("  {}", out::clean(b));
                 }
             }
         }
@@ -908,14 +1169,29 @@ fn cmd_branch(ctx: &Ctx, args: &[String]) -> ExitCode {
     }
 
     let name = name.unwrap();
-    if !git::valid_branch_name(name) {
-        return ctx.fail_code(
-            2,
-            "invalid_branch",
-            &format!("{}: {}", ctx.t("invalid_branch"), out::sanitize(name)),
-        );
+    match git::valid_branch_name(name) {
+        Ok(true) => {}
+        Ok(false) => {
+            return ctx.fail_code(
+                2,
+                "invalid_branch",
+                &format!("{}: {}", ctx.t("invalid_branch"), out::clean(name)),
+            )
+        }
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
     }
-    let exists = git::branch_exists(name);
+    let exists = match git::branch_exists(name) {
+        Ok(v) => v,
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
+    // A new branch name is published on push: scan it now.
+    // (Switching to / deleting an existing branch stays allowed;
+    // push scans the name again.)
+    if !exists && action != "delete" {
+        if let Err(code) = ctx.scan_message("(branch name)", name) {
+            return code;
+        }
+    }
     let (result, created, deleted) = match action {
         "delete" => {
             if !exists {
@@ -949,173 +1225,34 @@ fn cmd_branch(ctx: &Ctx, args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_go(ctx: &Ctx) -> ExitCode {
-    let root = match ctx.require_repo() {
-        Ok(r) => r,
-        Err(code) => return code,
+fn go_finish(
+    ctx: &Ctx,
+    hash: &str,
+    message: &str,
+    plan: Option<&git::PushPlan>,
+) -> ExitCode {
+    let outcome = match plan {
+        Some(plan) => do_push(ctx, plan),
+        None => Ok(PushOutcome::NoRemote),
     };
-    let entries = match git::status_entries() {
-        Ok(v) => v,
-        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
-    };
-    let (ahead, _) = match git::ahead_behind() {
-        Ok(v) => v,
-        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
-    };
-    let unpushed = match git::unpushed_commits() {
-        Ok(v) => v.len(),
-        Err(e) => return ctx.scan_error(&e),
-    };
-    let waiting = if git::has_origin() { ahead.max(unpushed) } else { ahead };
-    let interactive = std::io::stdin().is_terminal() && !ctx.opts.json;
-
-    if entries.is_empty() && waiting == 0 && !ctx.opts.dry_run {
-        if ctx.opts.json {
-            println!("{{\"ok\":true,\"command\":\"go\",\"action\":\"none\"}}");
-        } else {
-            println!("{}", out::green(ctx.color, ctx.t("no_changes")));
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    if ctx.opts.dry_run {
-        let files: Vec<String> = entries
-            .iter()
-            .filter(|e| e.worktree != 'D' && e.index != 'D')
-            .map(|e| e.path.clone())
-            .collect();
-        let tracked = match git::tracked_files() {
-            Ok(v) => v,
-            Err(e) => return ctx.scan_error(&e),
-        };
-        let mut findings = scan::scan_file_names(&files, "secret_file");
-        findings.extend(scan::scan_file_names(&tracked, "tracked_secret"));
-        findings.extend(scan::scan_working_files(&root, &files));
-        match unpushed_findings(ctx) {
-            Ok(v) => findings.extend(v),
-            Err(code) => return code,
-        }
-        let findings = scan::dedupe(findings);
-        let blocked = !findings.is_empty() && !ctx.opts.allow_secrets;
-        if ctx.opts.json {
-            println!(
-                "{{\"ok\":{},\"command\":\"go\",\"dry_run\":true,\"files\":{},\"blocked\":{},\"findings\":{}}}",
-                !blocked,
-                out::json_list(&files),
-                blocked,
-                ctx.findings_json(&findings)
-            );
-        } else {
-            println!("{}", out::bold(ctx.color, ctx.t("dry_run")));
-            println!("{}:", ctx.t("would_commit"));
-            for f in &files {
-                println!("  {}", out::sanitize(f));
-            }
-            if findings.is_empty() {
-                println!("{}", out::green(ctx.color, ctx.t("scan_ok")));
-            } else {
-                ctx.print_findings(&findings);
-            }
-        }
-        if blocked {
-            return ExitCode::from(3);
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    let mut hash = String::new();
-    let mut message = String::new();
-
-    if !entries.is_empty() {
-        if interactive {
-            let _ = cmd_status(ctx);
-        }
-        match ctx.confirm(ctx.t("go_confirm_add")) {
-            Ok(true) => {}
-            Ok(false) => return ctx.cancelled(false),
-            Err(code) => return code,
-        }
-        message = match &ctx.opts.message {
-            Some(m) => m.clone(),
-            None if interactive => {
-                let m = ctx.ask(ctx.t("go_ask_message"));
-                if m.is_empty() {
-                    return ctx.fail_code(2, "need_message", ctx.t("need_message"));
-                }
-                m
-            }
-            None => return ctx.fail_code(2, "need_message", ctx.t("need_message")),
-        };
-        if let Err(code) = ctx.scan_message("(commit message)", &message) {
-            return code;
-        }
-        if let Err(e) = git::out(&["add", "-A"]) {
-            return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")));
-        }
-        let mut findings = match staged_findings(ctx) {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-        match unpushed_findings(ctx) {
-            Ok(v) => findings.extend(v),
-            Err(code) => return code,
-        }
-        let findings = scan::dedupe(findings);
-        if !findings.is_empty() && !ctx.opts.allow_secrets {
-            return ctx.blocked(&findings);
-        }
-        match ctx.confirm(ctx.t("go_confirm_push")) {
-            Ok(true) => {}
-            Ok(false) => return ctx.cancelled(true),
-            Err(code) => return code,
-        }
-        hash = match do_commit(ctx, &message) {
-            Ok(h) => h,
-            Err(code) => return code,
-        };
-    } else {
-        let findings = match unpushed_findings(ctx) {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-        if !findings.is_empty() && !ctx.opts.allow_secrets {
-            return ctx.blocked(&findings);
-        }
-        match ctx.confirm(ctx.t("go_confirm_push_only")) {
-            Ok(true) => {}
-            Ok(false) => return ctx.cancelled(false),
-            Err(code) => return code,
-        }
-    }
-
-    let findings = match unpushed_findings(ctx) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    if !findings.is_empty() && !ctx.opts.allow_secrets {
-        if !hash.is_empty() && !ctx.opts.json {
-            eprintln!("{}", ctx.t("committed_not_pushed"));
-        }
-        return ctx.blocked(&findings);
-    }
-
-    match do_push(ctx) {
+    match outcome {
         Ok(PushOutcome::Pushed) => {
             if ctx.opts.json {
                 println!(
-                    "{{\"ok\":true,\"command\":\"go\",\"commit\":{},\"pushed\":true}}",
+                    "{{\"ok\":true,\"command\":\"go\",\"commit\":{},\"pushed\":true,\"blocked\":false,{}}}",
                     if hash.is_empty() {
                         "null".to_string()
                     } else {
-                        out::json_str(&hash)
-                    }
+                        out::json_str(hash)
+                    },
+                    ctx.allow_json()
                 );
             } else {
                 if !hash.is_empty() {
                     println!(
                         "{} {hash} {}",
                         out::green(ctx.color, ctx.t("committed")),
-                        out::sanitize(&message)
+                        out::clean(message)
                     );
                 }
                 println!("{}", out::green(ctx.color, ctx.t("pushed")));
@@ -1125,24 +1262,25 @@ fn cmd_go(ctx: &Ctx) -> ExitCode {
         Ok(PushOutcome::NoRemote) => {
             if ctx.opts.json {
                 println!(
-                    "{{\"ok\":false,\"command\":\"go\",\"commit\":{},\"pushed\":false,\"error\":{},\"error_code\":\"no_remote\",\"exit_code\":4}}",
+                    "{{\"ok\":false,\"command\":\"go\",\"commit\":{},\"pushed\":false,\"blocked\":false,\"error\":{},\"error_code\":\"no_remote\",\"exit_code\":4,{}}}",
                     if hash.is_empty() {
                         "null".to_string()
                     } else {
-                        out::json_str(&hash)
+                        out::json_str(hash)
                     },
                     out::json_str(if hash.is_empty() {
                         ctx.t("no_remote")
                     } else {
                         ctx.t("no_remote_committed")
-                    })
+                    }),
+                    ctx.allow_json()
                 );
             } else {
                 if !hash.is_empty() {
                     println!(
                         "{} {hash} {}",
                         out::green(ctx.color, ctx.t("committed")),
-                        out::sanitize(&message)
+                        out::clean(message)
                     );
                 }
                 eprintln!(
@@ -1163,9 +1301,264 @@ fn cmd_go(ctx: &Ctx) -> ExitCode {
     }
 }
 
+fn cmd_go(ctx: &Ctx) -> ExitCode {
+    let root = match ctx.require_repo() {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    if let Err(code) = ctx.check_unmerged() {
+        return code;
+    }
+    let entries = match git::status_entries() {
+        Ok(v) => v,
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
+    let (ahead, behind) = match git::ahead_behind() {
+        Ok(v) => v,
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
+    let has_origin = match git::has_origin() {
+        Ok(v) => v,
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
+    let has_head = match git::has_head() {
+        Ok(v) => v,
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
+    let branch = match git::branch() {
+        Ok(v) => v,
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
+    let interactive =
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && !ctx.opts.json;
+
+    if ctx.opts.dry_run {
+        let files: Vec<String> = entries
+            .iter()
+            .filter(|e| e.worktree != 'D' && e.index != 'D')
+            .map(|e| e.path.clone())
+            .collect();
+        let tracked = match git::tracked_files() {
+            Ok(v) => v,
+            Err(e) => return ctx.scan_error(&e),
+        };
+        let mut findings = scan::scan_file_names(&files, "secret_file");
+        findings.extend(scan::scan_file_names(&tracked, "tracked_secret"));
+        findings.extend(scan::scan_working_files(&root, &files));
+        if let Some(message) = &ctx.opts.message {
+            findings.extend(scan::scan_text(message, "(commit message)"));
+        }
+        let mut unpushed = 0usize;
+        if has_head {
+            match unpushed_findings(ctx) {
+                Ok((v, plan)) => {
+                    unpushed = plan.commits.len();
+                    findings.extend(v);
+                }
+                Err(code) => return code,
+            }
+        } else if !branch.is_empty() {
+            findings.extend(scan::scan_text(&branch, "(branch name)"));
+        }
+        let findings = scan::dedupe(findings);
+        let blocked = !findings.is_empty() && !ctx.opts.allow_secrets;
+        if !findings.is_empty() && ctx.opts.allow_secrets {
+            ctx.warn_allow(&findings);
+        }
+        if ctx.opts.json {
+            println!(
+                "{{\"ok\":{},\"command\":\"go\",\"dry_run\":true,\"files\":{},\"blocked\":{},\"error_code\":{},\"findings\":{},\"ahead\":{},\"behind\":{},\"unpushed\":{},\"has_remote\":{},\"branch\":{},\"exit_code\":{}, {}}}",
+                !blocked,
+                masked_json_list(&files),
+                blocked,
+                if blocked {
+                    "\"secret_blocked\""
+                } else {
+                    "null"
+                },
+                ctx.findings_json(&findings),
+                ahead,
+                behind,
+                unpushed,
+                has_origin,
+                out::json_str(&out::clean(&branch)),
+                if blocked { 3 } else { 0 },
+                ctx.allow_json()
+            );
+        } else {
+            println!("{}", out::bold(ctx.color, ctx.t("dry_run")));
+            println!("{}:", ctx.t("would_commit"));
+            for f in &files {
+                println!("  {}", out::clean(f));
+            }
+            if unpushed > 0 {
+                println!("{}: {unpushed}", ctx.t("ahead"));
+            }
+            if behind > 0 {
+                println!("{}", ctx.t("behind_hint"));
+            }
+            if !has_origin && (has_head || !entries.is_empty()) {
+                println!("{}", ctx.t("no_remote"));
+            }
+            if findings.is_empty() {
+                println!("{}", out::green(ctx.color, ctx.t("scan_ok")));
+            } else {
+                ctx.print_findings(&findings);
+                for hint in ctx.blocked_hints(&findings) {
+                    println!("{hint}");
+                }
+            }
+        }
+        if blocked {
+            return ExitCode::from(3);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if entries.is_empty() {
+        if !has_head {
+            if ctx.opts.json {
+                println!(
+                    "{{\"ok\":true,\"command\":\"go\",\"action\":\"none\",\"blocked\":false,\"error_code\":null}}"
+                );
+            } else {
+                println!("{}", out::green(ctx.color, ctx.t("no_changes")));
+                println!("{}", ctx.t("need_commit"));
+            }
+            return ExitCode::SUCCESS;
+        }
+        if !has_origin {
+            // Commits exist but there is nowhere to push them:
+            // that is not "no changes".
+            return ctx.fail_code(4, "no_remote", ctx.t("no_remote"));
+        }
+        let (findings, plan) = match unpushed_findings(ctx) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        if plan.commits.is_empty() {
+            if ctx.opts.json {
+                println!(
+                    "{{\"ok\":true,\"command\":\"go\",\"action\":\"none\",\"blocked\":false,\"ahead\":0,\"behind\":{},\"error_code\":null}}",
+                    behind
+                );
+            } else {
+                println!("{}", out::green(ctx.color, ctx.t("no_changes")));
+                if behind > 0 {
+                    println!("{}", ctx.t("behind_hint"));
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        if !findings.is_empty() {
+            if ctx.opts.allow_secrets {
+                ctx.warn_allow(&findings);
+            } else {
+                return ctx.blocked(&findings);
+            }
+        }
+        match ctx.confirm(ctx.t("go_confirm_push_only")) {
+            Ok(true) => {}
+            Ok(false) => return ctx.cancelled(false),
+            Err(code) => return code,
+        }
+        return go_finish(ctx, "", "", Some(&plan));
+    }
+
+    if has_origin && branch.is_empty() {
+        return ctx.fail_code(1, "detached_head", ctx.t("detached_head"));
+    }
+    if interactive {
+        let _ = cmd_status(ctx);
+    }
+    match ctx.confirm(ctx.t("go_confirm_add")) {
+        Ok(true) => {}
+        Ok(false) => return ctx.cancelled(false),
+        Err(code) => return code,
+    }
+    let message = match &ctx.opts.message {
+        Some(m) => m.clone(),
+        None if interactive => {
+            let m = ctx.ask(ctx.t("go_ask_message"));
+            if m.is_empty() {
+                return ctx.fail_code(2, "need_message", ctx.t("need_message"));
+            }
+            m
+        }
+        None => return ctx.fail_code(2, "need_message", ctx.t("need_message")),
+    };
+    if let Err(code) = ctx.scan_message("(commit message)", &message) {
+        return code;
+    }
+    if has_origin && !branch.is_empty() {
+        if let Err(code) = ctx.scan_message("(branch name)", &branch) {
+            return code;
+        }
+    }
+    if let Err(e) = git::out(&["add", "-A"]) {
+        return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")));
+    }
+    let findings = match staged_findings(ctx) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if !findings.is_empty() {
+        if ctx.opts.allow_secrets {
+            ctx.warn_allow(&findings);
+        } else {
+            return ctx.blocked(&findings);
+        }
+    }
+    match ctx.confirm(ctx.t("go_confirm_push")) {
+        Ok(true) => {}
+        Ok(false) => return ctx.cancelled(true),
+        Err(code) => return code,
+    }
+    let hash = match do_commit(ctx, &message) {
+        Ok(h) => h,
+        Err(code) => return code,
+    };
+    if !has_origin {
+        return go_finish(ctx, &hash, &message, None);
+    }
+    // Verified scan of everything the push would send, including
+    // commits that were already waiting. The push then sends
+    // exactly the scanned SHA.
+    let (findings, plan) = match unpushed_findings(ctx) {
+        Ok(v) => v,
+        Err(code) => {
+            if !ctx.opts.json {
+                eprintln!("{}", ctx.t("committed_not_pushed"));
+            }
+            return code;
+        }
+    };
+    if !findings.is_empty() {
+        if ctx.opts.allow_secrets {
+            ctx.warn_allow(&findings);
+        } else {
+            if !ctx.opts.json {
+                eprintln!("{}", ctx.t("committed_not_pushed"));
+            }
+            return ctx.blocked_extra(
+                &findings,
+                Some(&format!("\"commit\":{}", out::json_str(&hash))),
+            );
+        }
+    }
+    go_finish(ctx, &hash, &message, Some(&plan))
+}
+
 fn gh_command(args: &[&str]) -> Command {
+    gh_command_in(args, None)
+}
+
+fn gh_command_in(args: &[&str], dir: Option<&str>) -> Command {
     let mut cmd = Command::new("gh");
     git::scrub_env(&mut cmd);
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
     cmd.args(args);
     cmd
 }
@@ -1182,7 +1575,11 @@ fn gh_available(ctx: &Ctx) -> Result<(), ExitCode> {
 }
 
 fn run_gh(ctx: &Ctx, args: &[&str]) -> Result<String, ExitCode> {
-    let output = gh_command(args)
+    run_gh_in(ctx, args, None)
+}
+
+fn run_gh_in(ctx: &Ctx, args: &[&str], dir: Option<&str>) -> Result<String, ExitCode> {
+    let output = gh_command_in(args, dir)
         .output()
         .map_err(|e| ctx.fail_code(4, "gh_missing", &format!("gh: {e}")))?;
     if output.status.success() {
@@ -1194,32 +1591,68 @@ fn run_gh(ctx: &Ctx, args: &[&str]) -> Result<String, ExitCode> {
 }
 
 fn cmd_init(ctx: &Ctx, args: &[String]) -> ExitCode {
-    if let Err(code) = gh_available(ctx) {
-        return code;
-    }
-    match git::repo_root() {
-        Ok(Some(root)) => git::set_root(&root),
-        Ok(None) => {
-            if let Err(e) = git::out(&["init", "-b", "main"]) {
-                return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")));
-            }
-            if let Ok(Some(root)) = git::repo_root() {
-                git::set_root(&root);
+    // Everything is validated and confirmed before any side effect
+    // (git init, gh repo create). --public + --private is rejected
+    // in validate() before we get here.
+    let cwd = match std::env::current_dir() {
+        Ok(v) => v,
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("cwd: {e}")),
+    };
+    let existing_root = match git::repo_root() {
+        Ok(v) => v,
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
+    let root = existing_root.clone().unwrap_or_else(|| cwd.to_string_lossy().to_string());
+    let root_differs = existing_root.as_ref().map(|r| {
+        let root_canon = std::fs::canonicalize(r).unwrap_or_else(|_| std::path::PathBuf::from(r));
+        let cwd_canon = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+        root_canon != cwd_canon
+    }).unwrap_or(false);
+    if existing_root.is_some() {
+        git::set_root(&root);
+        match git::has_origin() {
+            Ok(true) => return ctx.fail_code(1, "origin_exists", ctx.t("origin_exists")),
+            Ok(false) => {}
+            Err(e) => {
+                return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")))
             }
         }
-        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
-    }
-    if git::has_origin() {
-        return ctx.fail_code(1, "origin_exists", ctx.t("origin_exists"));
+        if let Err(code) = ctx.check_unmerged() {
+            return code;
+        }
     }
     if let Some(desc) = &ctx.opts.description {
         if let Err(code) = ctx.scan_message("(description)", desc) {
             return code;
         }
     }
+    let name = args.first().cloned().unwrap_or_else(|| {
+        std::path::Path::new(&root)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "repo".to_string())
+    });
+    if name.starts_with('-')
+        || name.is_empty()
+        || name.chars().any(|c| c.is_control() || c == ' ')
+        || name.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        || name.split('/').count() > 2
+    {
+        return ctx.usage(&format!("invalid repository name: {}", out::clean(&name)));
+    }
+    if let Err(code) = ctx.scan_message("(repository name)", &name) {
+        return code;
+    }
     if ctx.opts.push {
-        if !git::has_head() {
+        if existing_root.is_none() {
             return ctx.fail_code(2, "need_commit", ctx.t("need_commit"));
+        }
+        match git::has_head() {
+            Ok(true) => {}
+            Ok(false) => return ctx.fail_code(2, "need_commit", ctx.t("need_commit")),
+            Err(e) => {
+                return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")))
+            }
         }
         match git::branch() {
             Ok(b) if b.is_empty() => {
@@ -1230,32 +1663,72 @@ fn cmd_init(ctx: &Ctx, args: &[String]) -> ExitCode {
                 return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")))
             }
         }
-        let findings = match unpushed_findings(ctx) {
+        // Pre-confirmation scan of the whole history (no origin yet,
+        // so everything would be sent). Re-scanned after creation
+        // against the real destination before pushing.
+        let (findings, _plan) = match unpushed_findings(ctx) {
             Ok(v) => v,
             Err(code) => return code,
         };
-        if !findings.is_empty() && !ctx.opts.allow_secrets {
-            return ctx.blocked(&findings);
+        if !findings.is_empty() {
+            if ctx.opts.allow_secrets {
+                ctx.warn_allow(&findings);
+            } else {
+                return ctx.blocked(&findings);
+            }
         }
     }
-    if ctx.opts.public {
-        match ctx.confirm(ctx.t("public_confirm")) {
-            Ok(true) => {}
-            Ok(false) => return ctx.cancelled(false),
-            Err(code) => return code,
-        }
+    if let Err(code) = gh_available(ctx) {
+        return code;
     }
-    let name = args.first().cloned().unwrap_or_else(|| {
-        std::env::current_dir()
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-            .unwrap_or_else(|| "repo".to_string())
+    let account = match run_gh(ctx, &["api", "user", "--jq", ".login"]) {
+        Ok(v) => v.trim().to_string(),
+        Err(code) => return code,
+    };
+    let owner = name
+        .split_once('/')
+        .map(|(owner, _)| owner.to_string())
+        .unwrap_or_else(|| account.clone());
+    let repo_name = name.rsplit('/').next().unwrap_or(&name).to_string();
+    let full_name = format!("{owner}/{repo_name}");
+    let visibility_label = ctx.t(if ctx.opts.public {
+        "visibility_public"
+    } else {
+        "visibility_private"
     });
-    if name.starts_with('-')
-        || name.is_empty()
-        || name.chars().any(|c| c.is_control() || c == ' ')
-    {
-        return ctx.usage(&format!("invalid repository name: {}", out::sanitize(&name)));
+    if !ctx.opts.json {
+        eprintln!("{}: {}", ctx.t("init_repo"), out::clean(&full_name));
+        eprintln!("{}: {}", ctx.t("init_visibility"), visibility_label);
+        eprintln!("{}: {}", ctx.t("init_account"), out::clean(&account));
+        eprintln!("{}: {}", ctx.t("init_root"), out::clean(&root));
+        if root_differs {
+            eprintln!("{}", out::yellow(ctx.color, ctx.t("init_root_warning")));
+        }
+    } else if root_differs {
+        eprintln!("{}", ctx.t("init_root_warning"));
+    }
+    // Creating an external repository always confirms (unless
+    // --yes). Public defaults to No.
+    let confirm_result = if ctx.opts.public {
+        ctx.confirm_default(ctx.t("init_confirm_public"), false)
+    } else {
+        ctx.confirm(ctx.t("init_confirm"))
+    };
+    match confirm_result {
+        Ok(true) => {}
+        Ok(false) => return ctx.cancelled(false),
+        Err(code) => return code,
+    }
+
+    // Side effects start here.
+    if existing_root.is_none() {
+        if let Err(e) = git::out(&["init", "-b", "main"]) {
+            return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")));
+        }
+        match git::repo_root() {
+            Ok(Some(new_root)) => git::set_root(&new_root),
+            _ => git::set_root(&root),
+        }
     }
     let visibility = if ctx.opts.public { "--public" } else { "--private" };
     let mut gh_args = vec![
@@ -1270,36 +1743,78 @@ fn cmd_init(ctx: &Ctx, args: &[String]) -> ExitCode {
         gh_args.push("--description");
         gh_args.push(desc);
     }
+    // Note: no gh --push. The push goes through the verified scan
+    // below, against the destination that was just created.
+    let text = match run_gh_in(ctx, &gh_args, Some(&root)) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let mut pushed = false;
     if ctx.opts.push {
-        gh_args.push("--push");
-    }
-    match run_gh(ctx, &gh_args) {
-        Ok(text) => {
-            if ctx.opts.json {
-                println!(
-                    "{{\"ok\":true,\"command\":\"init\",\"repo\":{},\"visibility\":{},\"pushed\":{},\"output\":{}}}",
-                    out::json_str(&name),
-                    out::json_str(if ctx.opts.public { "public" } else { "private" }),
-                    ctx.opts.push,
-                    out::json_str(&out::clean_error(text.trim()))
-                );
-            } else {
-                print!("{}", out::sanitize(&text));
-                println!(
-                    "{} {} ({})",
-                    out::green(ctx.color, ctx.t("repo_created")),
-                    out::sanitize(&name),
-                    ctx.t(if ctx.opts.public {
-                        "visibility_public"
-                    } else {
-                        "visibility_private"
-                    })
-                );
+        let (findings, plan) = match unpushed_findings(ctx) {
+            Ok(v) => v,
+            Err(code) => {
+                if !ctx.opts.json {
+                    eprintln!("{}", ctx.t("init_created_not_pushed"));
+                }
+                return code;
             }
-            ExitCode::SUCCESS
+        };
+        if !findings.is_empty() && !ctx.opts.allow_secrets {
+            if !ctx.opts.json {
+                eprintln!("{}", ctx.t("init_created_not_pushed"));
+            }
+            return ctx.blocked_extra(
+                &findings,
+                Some(&format!(
+                    "\"repo\":{},\"visibility\":{},\"pushed\":false",
+                    out::json_str(&out::clean(&full_name)),
+                    out::json_str(if ctx.opts.public { "public" } else { "private" })
+                )),
+            );
         }
-        Err(code) => code,
+        if !findings.is_empty() {
+            ctx.warn_allow(&findings);
+        }
+        match do_push(ctx, &plan) {
+            Ok(PushOutcome::Pushed) => pushed = true,
+            Ok(PushOutcome::NoRemote) => {
+                return ctx.fail_code(4, "no_remote", ctx.t("no_remote"))
+            }
+            Err(code) => {
+                if !ctx.opts.json {
+                    eprintln!("{}", ctx.t("init_created_not_pushed"));
+                }
+                return code;
+            }
+        }
     }
+    if ctx.opts.json {
+        println!(
+            "{{\"ok\":true,\"command\":\"init\",\"repo\":{},\"owner\":{},\"account\":{},\"visibility\":{},\"pushed\":{},\"blocked\":false,\"output\":{},\"root\":{},\"root_differs_from_cwd\":{}, {}}}",
+            out::json_str(&out::clean(&full_name)),
+            out::json_str(&out::clean(&owner)),
+            out::json_str(&out::clean(&account)),
+            out::json_str(if ctx.opts.public { "public" } else { "private" }),
+            pushed,
+            out::json_str(&out::clean(text.trim())),
+            out::json_str(&root),
+            root_differs,
+            ctx.allow_json()
+        );
+    } else {
+        print!("{}", out::clean(&text));
+        println!(
+            "{} {} ({})",
+            out::green(ctx.color, ctx.t("repo_created")),
+            out::clean(&full_name),
+            visibility_label
+        );
+        if pushed {
+            println!("{}", out::green(ctx.color, ctx.t("pushed")));
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_pr_issue(ctx: &Ctx, kind: &str, args: &[String]) -> ExitCode {
@@ -1320,9 +1835,9 @@ fn cmd_pr_issue(ctx: &Ctx, kind: &str, args: &[String]) -> ExitCode {
                 match run_gh(ctx, &[kind, "list", "--limit", "20", "--json", fields]) {
                     Ok(text) => {
                         println!(
-                            "{{\"ok\":true,\"command\":{},\"items\":{}}}",
+                            "{{\"ok\":true,\"command\":{},\"blocked\":false,\"items\":{}}}",
                             out::json_str(kind),
-                            text.trim()
+                            out::clean(text.trim())
                         );
                         ExitCode::SUCCESS
                     }
@@ -1331,7 +1846,7 @@ fn cmd_pr_issue(ctx: &Ctx, kind: &str, args: &[String]) -> ExitCode {
             } else {
                 match run_gh(ctx, &[kind, "list", "--limit", "20"]) {
                     Ok(text) => {
-                        print!("{}", out::sanitize(&text));
+                        print!("{}", out::clean(&text));
                         ExitCode::SUCCESS
                     }
                     Err(code) => code,
@@ -1368,12 +1883,13 @@ fn cmd_pr_issue(ctx: &Ctx, kind: &str, args: &[String]) -> ExitCode {
                 Ok(text) => {
                     if ctx.opts.json {
                         println!(
-                            "{{\"ok\":true,\"command\":{},\"url\":{}}}",
+                            "{{\"ok\":true,\"command\":{},\"url\":{},\"blocked\":false,{}}}",
                             out::json_str(kind),
-                            out::json_str(text.trim())
+                            out::json_str(&out::clean(text.trim())),
+                            ctx.allow_json()
                         );
                     } else {
-                        print!("{}", out::sanitize(&text));
+                        print!("{}", out::clean(&text));
                     }
                     ExitCode::SUCCESS
                 }
@@ -1405,7 +1921,7 @@ fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
                             out::green(ctx.color, ctx.t("setting_saved")),
                             ctx.t("setting_lang"),
                             lang.code(),
-                            path.display()
+                            out::clean(&path.to_string_lossy())
                         );
                     }
                     ExitCode::SUCCESS
@@ -1430,7 +1946,7 @@ fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
             "{}: {}",
             ctx.t("setting_path"),
             path.as_ref()
-                .map(|p| p.display().to_string())
+                .map(|p| out::clean(&p.to_string_lossy()))
                 .unwrap_or_else(|| "-".to_string())
         );
         println!("sgit setting lang ja|en");
@@ -1439,8 +1955,26 @@ fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let json_hint = args.iter().any(|a| a == "--json");
+    // args_os: a non-UTF-8 argument is a usage error (exit 2),
+    // never a panic from std::env::args.
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let json_hint = raw_args.iter().any(|a| a == "--json");
+    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
+    for raw in raw_args {
+        match raw.into_string() {
+            Ok(v) => args.push(v),
+            Err(_) => {
+                if json_hint {
+                    println!(
+                        "{{\"ok\":false,\"command\":\"\",\"blocked\":false,\"error\":\"argument is not valid UTF-8\",\"error_code\":\"usage\",\"exit_code\":2}}"
+                    );
+                } else {
+                    eprintln!("error: argument is not valid UTF-8");
+                }
+                return ExitCode::from(2);
+            }
+        }
+    }
     let lang_hint = args
         .windows(2)
         .find(|w| w[0] == "--lang")
@@ -1450,11 +1984,11 @@ fn main() -> ExitCode {
         Err(e) => {
             if json_hint {
                 println!(
-                    "{{\"ok\":false,\"command\":\"\",\"error\":{},\"error_code\":\"usage\",\"exit_code\":2}}",
-                    out::json_str(&e)
+                    "{{\"ok\":false,\"command\":\"\",\"blocked\":false,\"error\":{},\"error_code\":\"usage\",\"exit_code\":2}}",
+                    out::json_str(&out::clean(&e))
                 );
             } else {
-                eprintln!("error: {}", out::sanitize(&e));
+                eprintln!("error: {}", out::clean(&e));
             }
             return ExitCode::from(2);
         }
@@ -1466,6 +2000,8 @@ fn main() -> ExitCode {
         opts,
         color,
         command: command.clone(),
+        allow_used: Cell::new(false),
+        allow_bypassed: Cell::new(0),
     };
 
     if ctx.opts.version || command == "version" {
@@ -1533,5 +2069,36 @@ fn main() -> ExitCode {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirm_answers() {
+        assert!(parse_confirm_answer("\n", true));
+        assert!(!parse_confirm_answer("\n", false));
+        assert!(parse_confirm_answer("y\n", false));
+        assert!(parse_confirm_answer("yes\n", false));
+        assert!(!parse_confirm_answer("n\n", true));
+        assert!(!parse_confirm_answer("no\n", true));
+        assert!(!parse_confirm_answer("whatever\n", true));
+    }
+
+    #[test]
+    fn public_and_private_together_is_usage_error() {
+        let (command, positional, opts) =
+            parse_args(&["init".into(), "--public".into(), "--private".into()]).unwrap();
+        let ctx = Ctx {
+            lang: Lang::En,
+            opts,
+            color: false,
+            command,
+            allow_used: Cell::new(false),
+            allow_bypassed: Cell::new(0),
+        };
+        assert!(validate(&ctx, &positional).is_err());
     }
 }

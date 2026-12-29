@@ -66,8 +66,17 @@ pub fn out(args: &[&str]) -> Result<String, String> {
     }
 }
 
-pub fn ok(args: &[&str]) -> bool {
-    run(args).map(|o| o.status.success()).unwrap_or(false)
+/// Run a git command whose exit code 1 means "absent / no" and any
+/// other failure is a real error. Never fail open.
+fn yes_no(args: &[&str]) -> Result<bool, String> {
+    let output = run(args)?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(out::clean_error(
+            String::from_utf8_lossy(&output.stderr).trim(),
+        )),
+    }
 }
 
 /// Ok(None) means "not a repository"; Err means git itself failed.
@@ -81,9 +90,11 @@ pub fn repo_root() -> Result<Option<String>, String> {
         return Ok(Some(root));
     }
     let err = String::from_utf8_lossy(&output.stderr).to_string();
-    if err.contains("not a git repository") || output.status.code() == Some(128) {
+    if err.contains("not a git repository") {
         Ok(None)
     } else {
+        // Bare repo, dubious ownership, corrupt repo, ...: a real
+        // error, not "outside a repository".
         Err(out::clean_error(err.trim()))
     }
 }
@@ -98,28 +109,57 @@ pub fn head_short() -> String {
         .unwrap_or_default()
 }
 
-pub fn has_head() -> bool {
-    ok(&["rev-parse", "--verify", "--quiet", "HEAD"])
+pub fn has_head() -> Result<bool, String> {
+    yes_no(&["rev-parse", "--verify", "--quiet", "HEAD"])
 }
 
-pub fn has_origin() -> bool {
-    ok(&["remote", "get-url", "origin"])
+pub fn head_sha() -> Result<Option<String>, String> {
+    let output = run(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    match output.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(out::clean_error(
+            String::from_utf8_lossy(&output.stderr).trim(),
+        )),
+    }
 }
 
-pub fn upstream_ref() -> Option<String> {
-    out(&[
+pub fn has_origin() -> Result<bool, String> {
+    let output = run(&["remote", "get-url", "origin"])?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let err = String::from_utf8_lossy(&output.stderr).to_string();
+    if err.contains("No such remote") {
+        Ok(false)
+    } else {
+        Err(out::clean_error(err.trim()))
+    }
+}
+
+pub fn upstream_ref() -> Result<Option<String>, String> {
+    let output = run(&[
         "rev-parse",
         "--abbrev-ref",
         "--symbolic-full-name",
         "@{u}",
-    ])
-    .ok()
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty())
+    ])?;
+    if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Ok(if text.is_empty() { None } else { Some(text) });
+    }
+    let err = String::from_utf8_lossy(&output.stderr).to_string();
+    if err.contains("no upstream") || err.contains("does not point to a branch") {
+        Ok(None)
+    } else {
+        Err(out::clean_error(err.trim()))
+    }
 }
 
 pub fn ahead_behind() -> Result<(usize, usize), String> {
-    if upstream_ref().is_none() {
+    if upstream_ref()?.is_none() {
         return Ok((0, 0));
     }
     let text = out(&["rev-list", "--left-right", "--count", "HEAD...@{u}"])?;
@@ -127,6 +167,19 @@ pub fn ahead_behind() -> Result<(usize, usize), String> {
     let ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     Ok((ahead, behind))
+}
+
+/// Files with unresolved merge conflicts.
+pub fn unmerged_files() -> Result<Vec<String>, String> {
+    let text = out(&["ls-files", "-u", "-z", "--full-name"])?;
+    let mut files: Vec<String> = Vec::new();
+    for entry in text.split('\0').filter(|e| !e.is_empty()) {
+        let path = entry.rsplit('\t').next().unwrap_or(entry).to_string();
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    Ok(files)
 }
 
 #[derive(Debug, Clone)]
@@ -197,7 +250,7 @@ pub fn tracked_files() -> Result<Vec<String>, String> {
 }
 
 pub fn head_files() -> Result<Vec<String>, String> {
-    if !has_head() {
+    if !has_head()? {
         return Ok(Vec::new());
     }
     nul_list(&["ls-tree", "-r", "--name-only", "-z", "HEAD"])
@@ -218,7 +271,15 @@ fn capped_diff(args: &[&str], budget: &mut usize) -> Result<String, String> {
         return Err(TOO_LARGE.to_string());
     }
     *budget -= output.stdout.len();
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    // UTF-16 file content arrives as ASCII bytes interleaved with
+    // NULs. Removing the NULs restores the ASCII text (secret
+    // shapes are ASCII) so it can be scanned like any other line.
+    if output.stdout.contains(&0) {
+        let stripped: Vec<u8> = output.stdout.iter().copied().filter(|b| *b != 0).collect();
+        Ok(String::from_utf8_lossy(&stripped).to_string())
+    } else {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
 }
 
 const DIFF_FLAGS: &[&str] = &[
@@ -237,38 +298,175 @@ pub fn staged_diff() -> Result<String, String> {
     capped_diff(&args, &mut budget)
 }
 
-/// Commits that a push would send: everything reachable from HEAD that is
-/// not already on origin (or the upstream, or anything, in that order).
-pub fn unpushed_commits() -> Result<Vec<String>, String> {
-    if !has_head() {
+pub const DETACHED: &str = "sgit:detached-head";
+pub const DESTINATION_UNVERIFIED: &str = "sgit:destination-unverified:";
+
+/// What a push would send, verified against the actual push
+/// destination. `head` is the exact SHA that was scanned; the push
+/// uses it as the refspec source so commits created after the scan
+/// are never sent unscanned.
+#[derive(Debug, Clone)]
+pub struct PushPlan {
+    pub branch: String,
+    pub head: String,
+    pub remote_sha: Option<String>,
+    pub commits: Vec<String>,
+    /// True when the destination was checked with ls-remote.
+    pub verified: bool,
+    /// True when the whole history is scanned because the
+    /// destination branch is absent or does not match local
+    /// remote-tracking (origin URL changed, pushurl/insteadOf
+    /// pointing elsewhere, someone else pushed, ...).
+    pub full_history: bool,
+}
+
+pub fn parse_ls_remote(text: &str, refname: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let sha = parts.next()?;
+        let name = parts.next()?;
+        if name == refname
+            && (sha.len() == 40 || sha.len() == 64)
+            && sha.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(sha.to_lowercase());
+        }
+    }
+    None
+}
+
+fn rev_list(args: &[&str]) -> Result<Vec<String>, String> {
+    let text = out(args)?;
+    Ok(text
+        .lines()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
+/// Build the push plan. With an origin, the actual push destination
+/// (pushurl / pushInsteadOf included, via `remote get-url --push`)
+/// is queried with ls-remote: local remote-tracking alone never
+/// decides what is already pushed. If the destination branch is
+/// absent or its SHA differs from local tracking, the whole history
+/// is treated as unpushed. ls-remote failure is an error: an
+/// unverifiable destination is never pushed to.
+pub fn push_plan() -> Result<PushPlan, String> {
+    let branch = branch()?;
+    if branch.is_empty() || !valid_branch_name(&branch)? {
+        return Err(DETACHED.to_string());
+    }
+    let head = head_sha()?.ok_or_else(|| DETACHED.to_string())?;
+    if !has_origin()? {
+        return Ok(PushPlan {
+            branch,
+            head,
+            remote_sha: None,
+            commits: rev_list(&["rev-list", "HEAD"])?,
+            verified: false,
+            full_history: true,
+        });
+    }
+    let push_url = out(&["remote", "get-url", "--push", "origin"])?
+        .trim()
+        .to_string();
+    if push_url.is_empty() {
+        return Err("origin push URL is empty".to_string());
+    }
+    let refname = format!("refs/heads/{branch}");
+    let output = run(&["ls-remote", &push_url, &refname])?;
+    if !output.status.success() {
+        return Err(format!(
+            "{}{}",
+            DESTINATION_UNVERIFIED,
+            out::clean_error(String::from_utf8_lossy(&output.stderr).trim())
+        ));
+    }
+    let remote_sha = parse_ls_remote(
+        &String::from_utf8_lossy(&output.stdout),
+        &refname,
+    );
+    let tracking = {
+        let output = run(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/remotes/origin/{branch}"),
+        ])?;
+        match output.status.code() {
+            Some(0) => Some(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+            Some(1) => None,
+            _ => {
+                return Err(out::clean_error(
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                ))
+            }
+        }
+    };
+    let (commits, full_history) = match (&remote_sha, &tracking) {
+        (Some(remote), Some(local)) if remote == local => {
+            if *remote == head {
+                (Vec::new(), false)
+            } else {
+                (rev_list(&["rev-list", &format!("{remote}..HEAD")])?, false)
+            }
+        }
+        _ => (rev_list(&["rev-list", "HEAD"])?, true),
+    };
+    Ok(PushPlan {
+        branch,
+        head,
+        remote_sha,
+        commits,
+        verified: true,
+        full_history,
+    })
+}
+
+/// Local estimate of unpushed commits (no network). Only for
+/// display/dry-run guidance; never the basis for an actual push.
+pub fn unpushed_commits_local() -> Result<Vec<String>, String> {
+    if !has_head()? {
         return Ok(Vec::new());
     }
-    let text = if has_origin() {
-        out(&["rev-list", "HEAD", "--not", "--remotes=origin"])?
-    } else if upstream_ref().is_some() {
-        out(&["rev-list", "@{u}..HEAD"])?
-    } else {
-        out(&["rev-list", "HEAD"])?
-    };
-    Ok(text.lines().map(|s| s.trim().to_string()).collect())
+    let branch = branch()?;
+    if has_origin()? && !branch.is_empty() {
+        let tracking = format!("refs/remotes/origin/{branch}");
+        let output = run(&["rev-parse", "--verify", "--quiet", &tracking])?;
+        if output.status.success() {
+            return rev_list(&["rev-list", &format!("{tracking}..HEAD")]);
+        }
+        if output.status.code() != Some(1) {
+            return Err(out::clean_error(
+                String::from_utf8_lossy(&output.stderr).trim(),
+            ));
+        }
+    }
+    rev_list(&["rev-list", "HEAD"])
 }
 
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-/// Scan every unpushed commit individually: added lines, added file
-/// names and the commit message. A secret added in one commit and
-/// removed in the next is still caught, unlike a net diff.
-pub fn scan_unpushed() -> Result<Vec<Finding>, String> {
-    let commits = unpushed_commits()?;
+fn scan_commits(commits: &[String]) -> Result<Vec<Finding>, String> {
     if commits.len() > 1000 {
         return Err(TOO_LARGE.to_string());
     }
     let mut findings = Vec::new();
     let mut budget = MAX_TOTAL_DIFF_BYTES;
-    for commit in &commits {
-        let parent = out(&["rev-parse", "--verify", "--quiet", &format!("{commit}^")])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| EMPTY_TREE.to_string());
+    for commit in commits {
+        let parent_output = run(&["rev-parse", "--verify", "--quiet", &format!("{commit}^")])?;
+        let parent = match parent_output.status.code() {
+            Some(0) => String::from_utf8_lossy(&parent_output.stdout)
+                .trim()
+                .to_string(),
+            // Root commit: diff against the empty tree.
+            Some(1) => EMPTY_TREE.to_string(),
+            _ => {
+                return Err(out::clean_error(
+                    String::from_utf8_lossy(&parent_output.stderr).trim(),
+                ))
+            }
+        };
         let mut args = vec!["diff", &parent, commit];
         args.extend(DIFF_FLAGS);
         let diff = capped_diff(&args, &mut budget)?;
@@ -293,7 +491,18 @@ pub fn scan_unpushed() -> Result<Vec<Finding>, String> {
     Ok(scan::dedupe(findings))
 }
 
-pub fn valid_branch_name(name: &str) -> bool {
+/// Scan every commit the verified push plan would send: added
+/// lines, added file names and commit messages, plus the branch
+/// name itself. Returns the findings and the plan whose `head`
+/// must be used as the push refspec source.
+pub fn scan_unpushed() -> Result<(Vec<Finding>, PushPlan), String> {
+    let plan = push_plan()?;
+    let mut findings = scan_commits(&plan.commits)?;
+    findings.extend(scan::scan_text(&plan.branch, "(branch name)"));
+    Ok((scan::dedupe(findings), plan))
+}
+
+pub fn valid_branch_name(name: &str) -> Result<bool, String> {
     if name.is_empty()
         || name.starts_with('-')
         || name.starts_with('.')
@@ -308,22 +517,19 @@ pub fn valid_branch_name(name: &str) -> bool {
             .chars()
             .any(|c| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
     {
-        return false;
+        return Ok(false);
     }
     if name
         .split('/')
         .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
     {
-        return false;
+        return Ok(false);
     }
-    ok(&[
-        "check-ref-format",
-        &format!("refs/heads/{name}"),
-    ])
+    yes_no(&["check-ref-format", &format!("refs/heads/{name}")])
 }
 
-pub fn branch_exists(name: &str) -> bool {
-    ok(&[
+pub fn branch_exists(name: &str) -> Result<bool, String> {
+    yes_no(&[
         "show-ref",
         "--verify",
         "--quiet",
@@ -337,14 +543,30 @@ mod tests {
 
     #[test]
     fn branch_names() {
-        assert!(valid_branch_name("feature"));
-        assert!(valid_branch_name("feature/x-1"));
-        assert!(!valid_branch_name("-foo"));
-        assert!(!valid_branch_name("--upload-pack=touch"));
-        assert!(!valid_branch_name("a..b"));
-        assert!(!valid_branch_name("a b"));
-        assert!(!valid_branch_name(""));
-        assert!(!valid_branch_name("foo.lock"));
-        assert!(!valid_branch_name("/foo"));
+        assert!(valid_branch_name("feature").unwrap());
+        assert!(valid_branch_name("feature/x-1").unwrap());
+        assert!(!valid_branch_name("-foo").unwrap());
+        assert!(!valid_branch_name("--upload-pack=touch").unwrap());
+        assert!(!valid_branch_name("a..b").unwrap());
+        assert!(!valid_branch_name("a b").unwrap());
+        assert!(!valid_branch_name("").unwrap());
+        assert!(!valid_branch_name("foo.lock").unwrap());
+        assert!(!valid_branch_name("/foo").unwrap());
+    }
+
+    #[test]
+    fn ls_remote_parsing() {
+        let sha = "a".repeat(40);
+        let text = format!("{sha}\trefs/heads/main\n");
+        assert_eq!(
+            parse_ls_remote(&text, "refs/heads/main"),
+            Some(sha.clone())
+        );
+        assert_eq!(parse_ls_remote(&text, "refs/heads/other"), None);
+        assert_eq!(parse_ls_remote("", "refs/heads/main"), None);
+        assert_eq!(
+            parse_ls_remote("notasha\trefs/heads/main\n", "refs/heads/main"),
+            None
+        );
     }
 }

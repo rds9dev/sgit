@@ -85,6 +85,20 @@ pub fn merge_lang(content: &str, lang: Lang) -> String {
     body
 }
 
+/// Only a missing file means "start empty". Any other read
+/// failure (permission, invalid UTF-8, ...) aborts the save
+/// instead of overwriting the existing config with a blank one.
+fn read_existing_config(path: &std::path::Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!(
+            "cannot read existing config {}: {e}; not overwriting it",
+            path.display()
+        )),
+    }
+}
+
 pub fn save_lang(lang: Lang) -> Result<PathBuf, String> {
     let path = config_path()
         .ok_or_else(|| "HOME / XDG_CONFIG_HOME is not an absolute path".to_string())?;
@@ -93,30 +107,56 @@ pub fn save_lang(lang: Lang) -> Result<PathBuf, String> {
         .ok_or_else(|| "invalid config path".to_string())?
         .to_path_buf();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to write through symlink: {}",
-                path.display()
-            ));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write through symlink: {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!("not a regular file: {}", path.display()));
+            }
         }
-        if !meta.is_file() {
-            return Err(format!("not a regular file: {}", path.display()));
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
     }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_existing_config(&path)?;
     let body = merge_lang(&existing, lang);
 
-    let tmp = dir.join(format!(".config.toml.tmp.{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    // Unpredictable temp name, created with O_EXCL: a pre-planted
+    // symlink at a guessed name is never followed.
+    let mut tmp = dir.join(".config.toml.tmp");
+    let mut file = None;
+    for attempt in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        tmp = dir.join(format!(
+            ".config.toml.tmp.{}.{}.{}",
+            std::process::id(),
+            nanos,
+            attempt
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
     }
-    let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
+    let mut file = file.ok_or_else(|| "cannot create temp config file".to_string())?;
     let write_result = file
         .write_all(body.as_bytes())
         .and_then(|_| file.sync_all());
@@ -149,6 +189,15 @@ mod tests {
             Some(Lang::Ja)
         );
         assert_eq!(parse_lang(""), None);
+    }
+
+    #[test]
+    fn read_existing_distinguishes_missing_from_error() {
+        let missing = std::path::Path::new("/nonexistent-sgit-dir-xyz/config.toml");
+        assert_eq!(read_existing_config(missing).unwrap(), "");
+        // A directory is not "missing": reading it must error so the
+        // save aborts instead of blanking an existing config.
+        assert!(read_existing_config(std::path::Path::new("/tmp")).is_err());
     }
 
     #[test]
