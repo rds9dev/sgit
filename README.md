@@ -92,7 +92,7 @@ Error JSON carries a stable `error_code` and `command`. `blocked` is a boolean, 
 
 Exit codes: 0 = success, 1 = failure (cancelled, git failure, conflicts), 2 = usage error / confirmation required, 3 = blocked by the secret check (including too large to scan), 4 = not a repository / gh not logged in / no remote.
 
-`sgit hook install` adds `pre-commit` (checks staged changes), `commit-msg` (checks the commit message and author identity) and `pre-push` (checks exactly the range being pushed, plus the branch/tag name). Hooks installed by anything else are never overwritten or deleted. `--no-verify` bypasses them, so treat this as accident prevention, not a final line of defence.
+`sgit hook install` adds `pre-commit` (checks staged changes), `commit-msg` (checks the commit message and author identity) and `pre-push` (checks exactly the range being pushed, plus both the local and remote branch/tag names). Hooks installed by anything else are never overwritten or deleted. `--no-verify` bypasses them, so treat this as accident prevention, not a final line of defence.
 
 ## What the secret check covers
 

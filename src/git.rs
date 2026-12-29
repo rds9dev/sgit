@@ -148,7 +148,7 @@ pub fn scrub_env(cmd: &mut Command) {
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
 }
 
-pub fn run(args: &[&str]) -> Result<Output, String> {
+fn git_command(args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     scrub_env(&mut cmd);
     if let Some(root) = root() {
@@ -156,7 +156,13 @@ pub fn run(args: &[&str]) -> Result<Output, String> {
     }
     cmd.args(["-c", "core.quotepath=false"]);
     cmd.args(args);
-    cmd.output().map_err(|e| format!("git: {e}"))
+    cmd
+}
+
+pub fn run(args: &[&str]) -> Result<Output, String> {
+    git_command(args)
+        .output()
+        .map_err(|e| format!("git: {e}"))
 }
 
 pub fn out(args: &[&str]) -> Result<String, String> {
@@ -371,25 +377,13 @@ pub const MAX_DIFF_BYTES: usize = 10_000_000;
 pub const MAX_TOTAL_DIFF_BYTES: usize = 32_000_000;
 pub const TOO_LARGE: &str = "sgit:diff-too-large";
 
-fn capped_diff(
-    args: &[&str],
-    budget: &std::sync::atomic::AtomicUsize,
-) -> Result<String, String> {
-    let output = run(args)?;
-    if !output.status.success() {
-        return Err(out::clean_error(
-            String::from_utf8_lossy(&output.stderr).trim(),
-        ));
-    }
-    if output.stdout.len() > MAX_DIFF_BYTES {
-        return Err(TOO_LARGE.to_string());
-    }
-    // Shared total budget across parallel commit scans: charge
-    // atomically, fail closed when it runs out.
+/// Charge `n` bytes against the shared diff budget. False
+/// when it does not fit (fail closed).
+fn charge_budget(budget: &std::sync::atomic::AtomicUsize, n: usize) -> bool {
     let mut remaining = budget.load(std::sync::atomic::Ordering::SeqCst);
     loop {
-        let Some(next) = remaining.checked_sub(output.stdout.len()) else {
-            return Err(TOO_LARGE.to_string());
+        let Some(next) = remaining.checked_sub(n) else {
+            return false;
         };
         match budget.compare_exchange_weak(
             remaining,
@@ -397,18 +391,103 @@ fn capped_diff(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
         ) {
-            Ok(_) => break,
+            Ok(_) => return true,
             Err(actual) => remaining = actual,
         }
+    }
+}
+
+/// Run a diff, streaming stdout and enforcing the per-diff
+/// cap and the shared total budget as bytes arrive. The
+/// whole output is never buffered before the caps are
+/// checked: on overflow the child is killed and the scan
+/// fails closed. Bytes are charged to the budget before
+/// being retained, so parallel scans together retain at
+/// most the total budget (plus one read chunk each).
+fn capped_diff(
+    args: &[&str],
+    budget: &std::sync::atomic::AtomicUsize,
+) -> Result<String, String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = git_command(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    // Drain stderr (capped) on a side thread so a chatty git
+    // cannot deadlock against a full stderr pipe.
+    let stderr_thread = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            // Keep only the head for the error message, but
+            // keep draining so git never blocks on stderr.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match err.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < 65_536 {
+                            let keep = n.min(65_536 - buf.len());
+                            buf.extend_from_slice(&chunk[..keep]);
+                        }
+                    }
+                }
+            }
+            buf
+        })
+    });
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("git: no stdout".to_string());
+        }
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 65_536];
+    let mut failure: Option<String> = None;
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if bytes.len() + n > MAX_DIFF_BYTES || !charge_budget(budget, n) {
+                    failure = Some(TOO_LARGE.to_string());
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) => {
+                failure = Some(format!("git: {e}"));
+                break;
+            }
+        }
+    }
+    if failure.is_some() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| format!("git: {e}"))?;
+    let stderr = stderr_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    if let Some(f) = failure {
+        return Err(f);
+    }
+    if !status.success() {
+        return Err(out::clean_error(
+            String::from_utf8_lossy(&stderr).trim(),
+        ));
     }
     // UTF-16 file content arrives as ASCII bytes interleaved with
     // NULs. Removing the NULs restores the ASCII text (secret
     // shapes are ASCII) so it can be scanned like any other line.
-    if output.stdout.contains(&0) {
-        let stripped: Vec<u8> = output.stdout.iter().copied().filter(|b| *b != 0).collect();
+    if bytes.contains(&0) {
+        let stripped: Vec<u8> = bytes.iter().copied().filter(|b| *b != 0).collect();
         Ok(String::from_utf8_lossy(&stripped).to_string())
     } else {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        Ok(String::from_utf8_lossy(&bytes).to_string())
     }
 }
 
@@ -820,33 +899,70 @@ fn valid_rev(rev: &str) -> bool {
         && !rev.contains("..")
 }
 
-/// Scan an explicit commit set: a range (A..B, A...B) or a single
-/// revision (that commit and its ancestors). Revision strings are
+fn resolve_commit(rev: &str) -> Result<String, String> {
+    // Resolve first so a typo is an error, not an empty scan,
+    // and so the tip whose .sgitignore applies is pinned by
+    // SHA (rev-list order follows commit dates, so its first
+    // entry is not reliably the tip).
+    let sha = out(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{rev}^{{commit}}"),
+    ])
+    .map_err(|_| format!("unknown revision: {rev}"))?;
+    Ok(sha.trim().to_string())
+}
+
+/// Scan an explicit commit set: a range (A..B, A...B) or a
+/// single revision (that commit and its ancestors). The
+/// .sgitignore rules come from the tip being scanned. A
+/// symmetric range A...B has two tips, so it is split into
+/// B..A (tip A rules) and A..B (tip B rules): taking rules
+/// from whichever side rev-list happens to list first would
+/// let one side's rules suppress the other side's secrets.
 pub fn scan_range(spec: &str) -> Result<Vec<Finding>, String> {
-    let commits = if let Some((a, b)) = spec.split_once("...") {
+    if let Some((a, b)) = spec.split_once("...") {
         if !valid_rev(a) || !valid_rev(b) {
             return Err(format!("invalid revision range: {spec}"));
         }
-        rev_list(&["rev-list", &format!("{a}...{b}"), "--"])?
-    } else if let Some((a, b)) = spec.split_once("..") {
+        let tip_a = resolve_commit(a)?;
+        let tip_b = resolve_commit(b)?;
+        let only_a = rev_list(&["rev-list", &format!("{tip_b}..{tip_a}"), "--"])?;
+        let only_b = rev_list(&["rev-list", &format!("{tip_a}..{tip_b}"), "--"])?;
+        if only_a.len() + only_b.len() > 1000 {
+            return Err(TOO_LARGE.to_string());
+        }
+        let mut findings = Vec::new();
+        if !only_a.is_empty() {
+            findings.extend(scan_commits(&only_a, &tip_a)?);
+        }
+        if !only_b.is_empty() {
+            findings.extend(scan_commits(&only_b, &tip_b)?);
+        }
+        return Ok(scan::dedupe(findings));
+    }
+    let (commits, tip) = if let Some((a, b)) = spec.split_once("..") {
         if !valid_rev(a) || !valid_rev(b) {
             return Err(format!("invalid revision range: {spec}"));
         }
-        rev_list(&["rev-list", &format!("{a}..{b}"), "--"])?
+        let tip = resolve_commit(b)?;
+        let base = resolve_commit(a)?;
+        (
+            rev_list(&["rev-list", &format!("{base}..{tip}"), "--"])?,
+            tip,
+        )
     } else {
         if !valid_rev(spec) {
             return Err(format!("invalid revision: {spec}"));
         }
-        // Resolve first so a typo is an error, not an empty scan.
-        let sha = out(&["rev-parse", "--verify", "--quiet", &format!("{spec}^{{commit}}")])
-            .map_err(|_| format!("unknown revision: {spec}"))?;
-        rev_list(&["rev-list", sha.trim(), "--"])?
+        let tip = resolve_commit(spec)?;
+        (rev_list(&["rev-list", &tip, "--"])?, tip)
     };
     if commits.is_empty() {
         return Ok(Vec::new());
     }
-    let head = commits[0].clone();
-    scan_commits(&commits, &head)
+    scan_commits(&commits, &tip)
 }
 
 pub fn scan_history() -> Result<Vec<Finding>, String> {
@@ -872,6 +988,23 @@ mod tests {
         assert!(!valid_branch_name("").unwrap());
         assert!(!valid_branch_name("foo.lock").unwrap());
         assert!(!valid_branch_name("/foo").unwrap());
+    }
+
+    #[test]
+    fn diff_budget_charging_and_streaming_cap() {
+        let budget = std::sync::atomic::AtomicUsize::new(10);
+        assert!(charge_budget(&budget, 4));
+        assert!(!charge_budget(&budget, 7));
+        assert!(charge_budget(&budget, 6));
+        assert!(!charge_budget(&budget, 1));
+
+        // Streaming: output larger than the remaining budget
+        // is TOO_LARGE, not buffered-then-checked.
+        let big = std::sync::atomic::AtomicUsize::new(MAX_TOTAL_DIFF_BYTES);
+        let text = capped_diff(&["help", "-a"], &big).unwrap();
+        assert!(!text.is_empty());
+        let tiny = std::sync::atomic::AtomicUsize::new(4);
+        assert_eq!(capped_diff(&["help", "-a"], &tiny).unwrap_err(), TOO_LARGE);
     }
 
     #[test]

@@ -21,7 +21,7 @@
 - 除外件数は成功時も含め全スキャン系コマンドの人間向け出力とJSON（`sgitignore_suppressed`）に必ず出す。同一findingの重複スキャンは1件として数える。
 - マスク処理が未閉鎖引用符（don't等）で打ち切られない。代入検出・三重クォート判定も同様に継続する。
 - エントロピー検出の除外はspan単位（SRI値そのもの・integrityキー値・data URIペイロードのみ）。integrity等を含む行の無関係な秘密は検出・マスクされる。
-- フック保護: lstatでsymlink/ディレクトリ/特殊ファイルは読まずにforeign扱い、読み取りエラー・非UTF-8もforeign（上書き・削除しない）。sgit製判定は生成ヘッダ（shebang+マーカー+バージョン行、旧形式は生成本文）の署名一致のみ。`commit-msg` フックを追加し、メッセージ（コメント行・scissors除去）と作者情報を検査。pre-pushはref名（ブランチ/タグ）も検査する。hook JSONは操作後の状態を返す。
+- フック保護: lstatでsymlink/ディレクトリ/特殊ファイルは読まずにforeign扱い、読み取りエラー・非UTF-8もforeign（上書き・削除しない）。sgit製判定は生成ヘッダ（shebang+マーカー+バージョン行、旧形式は生成本文）の署名一致のみ。`commit-msg` フックを追加し、メッセージと作者情報を検査。pre-pushはref名（ブランチ/タグ）も検査する。hook JSONは操作後の状態を返す。
 - update: プレリリース比較をsemver規則に（rc.10 > rc.2）、タグURLは `https://github.com/rds9dev/sgit/releases/tag/` の完全一致のみ、バージョン文字列の文字種を制限（URL/端末注入不可）、SHA256SUMSの不正行はスキップし矛盾する重複は拒否、`update --check <version>` はusageエラー。tarの名前/型リスト件数一致と重複メンバーも検証する。
 - `install.ps1` にtarメンバー型検証（`tar -tvzf`）と抽出後・宛先のsymlink/reparse point拒否を追加し、install.sh/updateと揃えた。`install.sh` はカスタムインストール先のPATH判定とバージョン形式検証（1.2.3abc拒否）を修正。
 - `sgit branch delete|switch|create`（名前なし）と `branch -d`（名前なし）はusageエラー（同名ブランチを作らない。作るなら `branch create -- delete`）。
@@ -36,6 +36,15 @@
 - 旧形式フック（バージョン行なし）は、生成本文（scan行）まで一致する場合のみsgit製として認識する。マーカー文字列だけを含む外国製フックはforeignとして残るため、旧sgitフックを手で編集していた場合は手動削除が要る。
 - `.sgitignore` の変更はステージして初めてコミット系チェックに効く。push/履歴ではtipコミットの版が効くため、ルール追加と対象ファイルは同じコミットに入れるのが確実。
 - `sgit update <version>` のダウングレード許可は従来通り（明示指定時のみ）。
+
+### v1.0.0候補 再レビュー（low）残り6件 対応済み
+
+- pre-pushフックはlocal_refだけでなくremote_ref（実際に公開される名前）も検査する。`sgit scan --ref` は複数指定可能。フック版は3に上げ、旧版（2/legacy）フックはinstallで更新される。
+- commit-msgフックはメッセージファイルをrawのまま検査する。cleanupモードをフックから確定できず、`git commit -m '# <秘密>'` のようなコメント行形式の秘密が残るため、コメント行・scissors以降も含めてfail-closedに倒した（エディタのテンプレートコメントや `commit -v` の差分に秘密形の文字列があると止まる場合がある）。
+- `sgit doctor` は作業ツリーの `.sgitignore` をlstatで通常ファイル・65,536バイト以下のときだけ読み、読み自体も上限付き。symlink（/dev/zero等）・特殊ファイル・過大・非UTF-8は読まずに警告する。
+- 差分取得はstdoutを逐次読みし、1件10MB・合計32MBの上限を到達時点で判定して子プロセスをkillする（上限チェック前に全出力をバッファしない）。合計予算は保持前にチャージするため、並列スキャンでも保持量は合計予算＋読みチャンク分に収まる。
+- 対称レンジ `A...B` は `B..A`（tip Aのルール）と `A..B`（tip Bのルール）に分けて検査する。片側tipの `.sgitignore` がもう片側の秘密を抑止しない。範囲のtipはSHAに解決して固定する（rev-list順序＝コミット日時に依存しない）。
+- sgit製フック判定は生成テンプレート全体の完全一致のみ（既知バージョン行 2/3 またはlegacy＋その版が生成した本文ちょうど）。ヘッダをコピーして独自処理を足したフック、未知バージョン、版と本文の組み合わせ違いはforeignとして上書き・削除しない。手編集したsgitフックは手動削除が要る。
 
 ## v0.3.0（659bdb2、タグ未発行のままv1.0.0へ統合予定）
 

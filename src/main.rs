@@ -37,7 +37,7 @@ struct Opts {
     description: Option<String>,
     lang: Option<Lang>,
     message_file: Option<String>,
-    ref_name: Option<String>,
+    ref_names: Vec<String>,
     count: usize,
     count_set: bool,
 }
@@ -374,7 +374,7 @@ fn parse_args(args: &[String]) -> Result<(String, Vec<String>, Opts), String> {
             "--version" | "-V" => opts.version = true,
             "-m" | "--message" => opts.message = Some(value(&mut i)?),
             "--message-file" => opts.message_file = Some(value(&mut i)?),
-            "--ref" => opts.ref_name = Some(value(&mut i)?),
+            "--ref" => opts.ref_names.push(value(&mut i)?),
             "--title" => opts.title = Some(value(&mut i)?),
             "--body" => opts.body = Some(value(&mut i)?),
             "--description" => opts.description = Some(value(&mut i)?),
@@ -470,7 +470,7 @@ fn validate(ctx: &Ctx, positional: &[String]) -> Result<(), ExitCode> {
         ("graph", o.graph),
         ("include-untracked", o.untracked),
         ("message-file", o.message_file.is_some()),
-        ("ref", o.ref_name.is_some()),
+        ("ref", !o.ref_names.is_empty()),
     ];
     for (name, is_used) in used {
         if *is_used && !allow.contains(name) {
@@ -2488,15 +2488,18 @@ fn cmd_scan(ctx: &Ctx, args: &[String]) -> ExitCode {
         + ctx.opts.message_file.is_some() as u8;
     if modes > 1 || (modes == 1 && !args.is_empty()) {
         return ctx.usage(
-            "scan [--staged|--worktree|--history|--message-file <file>|<rev-range>] [--ref <ref>]",
+            "scan [--staged|--worktree|--history|--message-file <file>|<rev-range>] [--ref <ref>]...",
         );
     }
-    if ctx.opts.ref_name.is_some() && args.is_empty() {
-        return ctx.usage("scan <rev-range> --ref <ref>");
+    if !ctx.opts.ref_names.is_empty() && args.is_empty() {
+        return ctx.usage("scan <rev-range> --ref <ref>...");
     }
-    // commit-msg hook mode: scan the message file (comment
-    // lines and the scissors cut removed, like git does) plus
-    // the author/committer identity that will be published.
+    // commit-msg hook mode: scan the raw message file plus the
+    // author/committer identity that will be published. The
+    // hook cannot know git's cleanup mode: `git commit -m
+    // '# secret'` keeps the '#' line in the commit, so
+    // stripping comment lines / the scissors cut here would
+    // let exactly that through. Fail closed on the raw text.
     if let Some(path) = &ctx.opts.message_file {
         if let Err(e) = git::load_sgitignore_index() {
             return ctx.scan_error(&e);
@@ -2519,23 +2522,7 @@ fn cmd_scan(ctx: &Ctx, args: &[String]) -> ExitCode {
                 )
             }
         };
-        let comment_char = git::config_get("core.commentChar")
-            .ok()
-            .flatten()
-            .filter(|v| v.len() == 1)
-            .unwrap_or_else(|| "#".to_string());
-        let mut message = String::new();
-        for line in raw.lines() {
-            if line.starts_with(&format!("{comment_char} ------------------------ >8")) {
-                break;
-            }
-            if line.starts_with(comment_char.as_str()) {
-                continue;
-            }
-            message.push_str(line);
-            message.push('\n');
-        }
-        let mut findings = scan::scan_text(&message, "(commit message)");
+        let mut findings = scan::scan_text(&raw, "(commit message)");
         let mut identity: Vec<String> = Vec::new();
         for name in [
             "GIT_AUTHOR_NAME",
@@ -2562,9 +2549,13 @@ fn cmd_scan(ctx: &Ctx, args: &[String]) -> ExitCode {
     if let Some(spec) = args.first() {
         return match git::scan_range(spec) {
             Ok(mut findings) => {
-                // pre-push hook: the ref name itself is published
-                // too (branch/tag names), scan it like sgit push.
-                if let Some(ref_name) = &ctx.opts.ref_name {
+                // pre-push hook: the ref names themselves are
+                // published too (branch/tag names), scan them
+                // like sgit push. Both the local ref and the
+                // remote ref matter: `git push origin
+                // main:refs/heads/<secret>` publishes the
+                // remote name even though the local one is clean.
+                for ref_name in &ctx.opts.ref_names {
                     let short = ref_name
                         .strip_prefix("refs/heads/")
                         .map(|n| (n, "(branch name)"))
@@ -2639,7 +2630,7 @@ fn hook_script(kind: &str) -> String {
             shell_quote(&exe)
         )
     };
-    let header = format!("#!/bin/sh\n{HOOK_MARKER}\n# sgit-hook-version: 2\n");
+    let header = format!("#!/bin/sh\n{HOOK_MARKER}\n# sgit-hook-version: 3\n");
     match kind {
         "pre-commit" => format!("{header}{run}\n").replace("\"$@\"", "scan --staged"),
         "commit-msg" => {
@@ -2653,28 +2644,105 @@ fn hook_script(kind: &str) -> String {
             format!(
                 "{header}status=0\nwhile read -r local_ref local_sha remote_ref remote_sha; do\n  case \"$local_sha\" in *[!0]*|'') ;; *) continue ;; esac\n  if [ -z \"$remote_sha\" ] || ! printf '%s' \"$remote_sha\" | grep -q '[^0]'; then\n    range=\"$local_sha\"\n  else\n    range=\"$remote_sha..$local_sha\"\n  fi\n  {run} || status=1\ndone\nexit $status\n"
             )
-            .replace("\"$@\"", "scan \"$range\" --ref \"$local_ref\"")
+            .replace(
+                "\"$@\"",
+                "scan \"$range\" --ref \"$local_ref\" --ref \"$remote_ref\"",
+            )
         }
     }
 }
 
-/// A hook is sgit's only when it carries the exact generated
-/// header (shebang + marker + version line), or the legacy
-/// header plus a known generated scan line. A foreign hook
-/// that merely mentions the marker somewhere is foreign.
+/// True for exactly what shell_quote() produces: single-quoted,
+/// with embedded quotes escaped as '\'' and nothing else.
+fn is_shell_quoted(s: &str) -> bool {
+    let Some(mut rest) = s
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    else {
+        return false;
+    };
+    while let Some(at) = rest.find('\'') {
+        if !rest[at..].starts_with("'\\''") {
+            return false;
+        }
+        rest = &rest[at + 4..];
+    }
+    true
+}
+
+/// True for a generated run line invoking sgit with exactly
+/// `args`: either the plain form, or the PATH-with-fallback
+/// form carrying a shell-quoted exe path.
+fn is_hook_run_line(line: &str, args: &str) -> bool {
+    if line == format!("sgit {args}") {
+        return true;
+    }
+    let Some(rest) = line.strip_prefix(&format!(
+        "if command -v sgit >/dev/null 2>&1; then sgit {args}; else "
+    )) else {
+        return false;
+    };
+    match rest.strip_suffix(&format!(" {args}; fi")) {
+        Some(quoted) => is_shell_quoted(quoted),
+        None => false,
+    }
+}
+
+/// A hook is sgit's only when the whole file is exactly a
+/// known generated template: shebang + marker + a known
+/// version line (2 or 3; absent = legacy) + the exact body
+/// that version generated. A foreign hook that merely
+/// mentions the marker, or copies the header and adds its
+/// own lines, is foreign and is never overwritten/deleted.
 fn is_sgit_hook(body: &str) -> bool {
-    let mut lines = body.lines();
-    if lines.next() != Some("#!/bin/sh") || lines.next() != Some(HOOK_MARKER) {
+    let lines: Vec<&str> = body.lines().collect();
+    if lines.len() < 3 || lines[0] != "#!/bin/sh" || lines[1] != HOOK_MARKER {
         return false;
     }
-    match lines.next() {
-        Some(line) if line.starts_with("# sgit-hook-version:") => true,
-        // Legacy hooks (pre-version-line): generated body only.
-        _ => {
-            body.contains("scan --staged")
-                || body.contains("scan \"$range\"")
-                || body.contains("scan --message-file")
-        }
+    let (version, body_lines) = match lines[2] {
+        "# sgit-hook-version: 2" => (2, &lines[3..]),
+        "# sgit-hook-version: 3" => (3, &lines[3..]),
+        _ => (0, &lines[2..]),
+    };
+    // pre-commit / commit-msg: a single run line.
+    if body_lines.len() == 1 {
+        return is_hook_run_line(body_lines[0], "scan --staged")
+            || is_hook_run_line(body_lines[0], "scan --message-file \"$1\"");
+    }
+    // pre-push: the exact generated loop. Version 3 also
+    // scans the remote ref name; version 2 / legacy scanned
+    // only the local ref (or, oldest, no ref at all).
+    const PRE_PUSH_FIXED: [&str; 8] = [
+        "status=0",
+        "while read -r local_ref local_sha remote_ref remote_sha; do",
+        "  case \"$local_sha\" in *[!0]*|'') ;; *) continue ;; esac",
+        "  if [ -z \"$remote_sha\" ] || ! printf '%s' \"$remote_sha\" | grep -q '[^0]'; then",
+        "    range=\"$local_sha\"",
+        "  else",
+        "    range=\"$remote_sha..$local_sha\"",
+        "  fi",
+    ];
+    if body_lines.len() != 11
+        || body_lines[..8] != PRE_PUSH_FIXED
+        || body_lines[9] != "done"
+        || body_lines[10] != "exit $status"
+    {
+        return false;
+    }
+    let Some(run) = body_lines[8]
+        .strip_prefix("  ")
+        .and_then(|l| l.strip_suffix(" || status=1"))
+    else {
+        return false;
+    };
+    if version == 3 {
+        is_hook_run_line(
+            run,
+            "scan \"$range\" --ref \"$local_ref\" --ref \"$remote_ref\"",
+        )
+    } else {
+        is_hook_run_line(run, "scan \"$range\" --ref \"$local_ref\"")
+            || is_hook_run_line(run, "scan \"$range\"")
     }
 }
 
@@ -2819,6 +2887,42 @@ fn cmd_hook(ctx: &Ctx, args: &[String]) -> ExitCode {
     }
 }
 
+/// Working-tree .sgitignore as doctor sees it. The file is
+/// untrusted (a cloned repo can ship a symlink to /dev/zero),
+/// so it is only read when lstat says regular file within
+/// the size cap, and even then the read itself is capped.
+enum WorktreeSgitignore {
+    Absent,
+    Present(String),
+    /// Exists but must not be read: symlink, special file,
+    /// oversized, non-UTF-8 or unreadable.
+    Unreadable,
+}
+
+fn read_worktree_sgitignore(path: &std::path::Path) -> WorktreeSgitignore {
+    use std::io::Read as _;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return WorktreeSgitignore::Absent
+        }
+        Err(_) => return WorktreeSgitignore::Unreadable,
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 65_536 {
+        return WorktreeSgitignore::Unreadable;
+    }
+    let mut bytes = Vec::new();
+    match std::fs::File::open(path)
+        .and_then(|f| f.take(65_537).read_to_end(&mut bytes))
+    {
+        Ok(_) if bytes.len() <= 65_536 => match String::from_utf8(bytes) {
+            Ok(content) => WorktreeSgitignore::Present(content),
+            Err(_) => WorktreeSgitignore::Unreadable,
+        },
+        _ => WorktreeSgitignore::Unreadable,
+    }
+}
+
 struct Check {
     name: &'static str,
     status: &'static str,
@@ -2922,23 +3026,28 @@ fn cmd_doctor(ctx: &Ctx) -> ExitCode {
                 // working-tree .sgitignore that is not staged
                 // does nothing; say so instead of staying silent.
                 let worktree_path = std::path::Path::new(&root).join(".sgitignore");
-                let worktree = std::fs::read_to_string(&worktree_path).ok();
+                let worktree = read_worktree_sgitignore(&worktree_path);
                 match git::load_sgitignore_index() {
-                    Ok(state) if !state.present => {
-                        if worktree.is_some() {
-                            add(
-                                ".sgitignore",
-                                "warn",
-                                "present in working tree but not staged/tracked: ignored (stage it to apply)".to_string(),
-                            );
-                        } else {
-                            add(".sgitignore", "ok", "none".to_string());
+                    Ok(state) if !state.present => match worktree {
+                        WorktreeSgitignore::Present(_) => add(
+                            ".sgitignore",
+                            "warn",
+                            "present in working tree but not staged/tracked: ignored (stage it to apply)".to_string(),
+                        ),
+                        WorktreeSgitignore::Unreadable => add(
+                            ".sgitignore",
+                            "warn",
+                            "working-tree .sgitignore is a symlink/special/oversized file: not read, no rules applied".to_string(),
+                        ),
+                        WorktreeSgitignore::Absent => {
+                            add(".sgitignore", "ok", "none".to_string())
                         }
-                    }
+                    },
                     Ok(state) => {
                         let differs = match (&worktree, &state.content) {
-                            (Some(w), Some(c)) => w != c,
-                            (None, Some(_)) => true,
+                            (WorktreeSgitignore::Present(w), Some(c)) => w != c,
+                            (WorktreeSgitignore::Absent, Some(_)) => true,
+                            (WorktreeSgitignore::Unreadable, _) => true,
                             _ => false,
                         };
                         if state.invalid > 0 {
@@ -3331,9 +3440,18 @@ mod tests {
 
     #[test]
     fn hook_signature_recognition() {
-        // Current generated header.
+        // Every hook this build generates is recognized.
+        for kind in HOOK_KINDS {
+            assert!(is_sgit_hook(&hook_script(kind)), "{kind}");
+        }
+        assert!(hook_script("pre-push")
+            .contains("scan \"$range\" --ref \"$local_ref\" --ref \"$remote_ref\""));
+        // Previous generated versions (exact templates).
         assert!(is_sgit_hook(
             "#!/bin/sh\n# sgit-managed hook\n# sgit-hook-version: 2\nsgit scan --staged\n"
+        ));
+        assert!(is_sgit_hook(
+            "#!/bin/sh\n# sgit-managed hook\n# sgit-hook-version: 3\nsgit scan --message-file \"$1\"\n"
         ));
         // Legacy generated hook (no version line).
         assert!(is_sgit_hook(
@@ -3348,6 +3466,79 @@ mod tests {
         ));
         assert!(!is_sgit_hook("# sgit-managed hook\nsgit scan --staged\n"));
         assert!(!is_sgit_hook(""));
+        // Copied header + own lines is foreign, even with a
+        // version line that prefix-matches a known one.
+        assert!(!is_sgit_hook(
+            "#!/bin/sh\n# sgit-managed hook\n# sgit-hook-version: 3\necho mine\n"
+        ));
+        assert!(!is_sgit_hook(
+            "#!/bin/sh\n# sgit-managed hook\n# sgit-hook-version: 30\nsgit scan --staged\n"
+        ));
+        assert!(!is_sgit_hook(
+            "#!/bin/sh\n# sgit-managed hook\n# sgit-hook-version: 3\nsgit scan --staged\necho mine\n"
+        ));
+        // Version/body combinations that were never generated.
+        let v3_pre_push = hook_script("pre-push");
+        assert!(!is_sgit_hook(
+            &v3_pre_push.replace("# sgit-hook-version: 3", "# sgit-hook-version: 2")
+        ));
+        assert!(!is_sgit_hook(&v3_pre_push.replace(
+            " --ref \"$remote_ref\"",
+            ""
+        )));
+    }
+
+    #[test]
+    fn multiple_ref_options_accumulate() {
+        let (_, positional, opts) = parse_args(&[
+            "scan".into(),
+            "a..b".into(),
+            "--ref".into(),
+            "refs/heads/main".into(),
+            "--ref".into(),
+            "refs/heads/secret".into(),
+        ])
+        .unwrap();
+        assert_eq!(positional, ["a..b"]);
+        assert_eq!(
+            opts.ref_names,
+            ["refs/heads/main", "refs/heads/secret"]
+        );
+    }
+
+    #[test]
+    fn worktree_sgitignore_read_is_capped_and_no_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "sgit-doctor-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".sgitignore");
+        assert!(matches!(
+            read_worktree_sgitignore(&path),
+            WorktreeSgitignore::Absent
+        ));
+        std::fs::write(&path, "path:docs/**\n").unwrap();
+        assert!(matches!(
+            read_worktree_sgitignore(&path),
+            WorktreeSgitignore::Present(ref c) if c == "path:docs/**\n"
+        ));
+        std::fs::write(&path, "x".repeat(65_537)).unwrap();
+        assert!(matches!(
+            read_worktree_sgitignore(&path),
+            WorktreeSgitignore::Unreadable
+        ));
+        std::fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+            assert!(matches!(
+                read_worktree_sgitignore(&path),
+                WorktreeSgitignore::Unreadable
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
