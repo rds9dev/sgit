@@ -1,0 +1,12 @@
+[package]
+name = "sgit"
+version = "0.1.0"
+edition = "2021"
+description = "A friendly git CLI that blocks secret leaks before you push"
+license = "MIT"
+repository = "https://github.com/rds9dev/safe-git-push"
+
+[profile.release]
+opt-level = 3
+strip = true
+lto = true

@@ -1,65 +1,58 @@
-# Safe Git Push
+# sgit
 
-機密情報（`.env`、セッションログ、AIエージェントの設定など）を守りながら、安全に GitHub / GitLab へプッシュするためのインタラクティブ CLI ツールです。
+gitをもっと分かりやすくするCLI。gituiみたいなTUIが苦手な人向け。
+秘密情報（.env、鍵、トークンっぽい値）を見つけたら、警告で流さず止めます。
 
-AI エージェントを使って開発していると、セッションログや `.env` がうっかりパブリックリポジトリに push されてしまうリスクがあります。このツールは push 前に `.gitignore` の整備と `.env` のダミー化を自動で行います。
+## 使い方
 
-## フォルダ構成
+```bash
+sgit go                 # 追加→チェック→コミット→push を対話で一括
+sgit status             # 今の状態
+sgit add                # 変更を全部追加
+sgit commit -m "fix"    # コミット
+sgit push
+sgit pull
+sgit log                # 履歴（コミットID付き）
+sgit diff               # 差分
+sgit branch             # ブランチ一覧
+sgit branch feature     # 作って切り替え
+sgit init               # GitHubにリポジトリ作成（非公開がデフォルト）
+sgit init --public      # 公開で作る
+sgit pr                 # Pull Request一覧
+sgit pr create          # Pull Request作成
+sgit issue              # Issue一覧
+sgit setting lang en    # 表示言語を英語に
+```
 
-- `linux/` — Linux / macOS 用スクリプトとインストーラー
-- `windows/` — Windows 用スクリプトとインストーラー
-- `gitpush.toml.example` — 設定ファイルの例
-- `Dockerfile` — コンテナ実行用
+スクリプトやAIエージェントからは確認なし＋JSONで:
 
-使っている OS のフォルダを開いて、それぞれの README を参照してください。
+```bash
+sgit go --yes -m "fix bug" --json
+sgit status --json
+```
 
-## 主な機能
+終了コード: 0=成功、1=失敗、2=使い方ミス、3=秘密情報でブロック、4=リポジトリ外／gh未ログイン。
 
-1. `.gitignore` の自動生成（`.env`, `__pycache__/`, `.roo/`, `.aider/`, `.qwen/` などを除外）
-2. `.env` の自動スキャン → `.env.example` 生成（値をダミー化）
-3. リポジトリの自動作成（public / private 選択式、`gh` / `glab` 使用）
-4. GitHub / GitLab リモート URL の設定（`git init` / `remote add` / `branch -M main`）
-5. プッシュ前の確認（`y` のみ `git push` を実行）
+## 認証
 
-## 高度な自動化機能（v1.2.0）
+トークンは持ちません。GitHub連携は `gh auth login` 済みの gh コマンドに任せます。
 
-`gitpush.toml` をプロジェクトに置くと有効になる機能:
+## 設定
 
-- **pre-commit フック自動登録** — `.env` やトークンがコミットされるのをブロック
-- **CI ワークフロー自動生成** — `.github/workflows/secret-scan.yml`（gitleaks でプッシュ時スキャン）
-- **リモート警告** — 予期しないリモートへの push を警告
-- **自己更新** — 起動時に GitHub 上の最新版と比較し更新を提案（stable / beta チャンネル可）
-- **ソース内秘密リテラルスキャン** — `ghp_...` 等を検出して警告（`scan_secrets`）
-- **機密ファイル警告** — `.pem` / `.key` 等を検出して警告（`warn_secret_files`）
-- **.gitignore ギャップチェック** — 不足パターンを警告し追加を提案（`check_gitignore_gap`）
-- **コミット履歴スキャン** — 過去のコミットもスキャン（重い・デフォルト off、`scan_history`）
-- **dry-run プレビュー** — push 前に `git diff --stat` を表示（`dry_run`）
-- **マルチリモート push** — 追加リモートへ一斉 push（`extra_remotes`）
-- **コミットメッセージ指定** — デフォルト / 入力 / `--message`（`default_message`）
-- **ブランチ自動命名** — パターン指定で自動命名（`branch_pattern`、デフォルト off）
-- **ログ出力** — `gitpush.log` へ記録（`log_file`）
-- **GitLab / Bitbucket 対応** — `provider = "gitlab"`（`glab` 使用）
-- **トークンで push** — GitHub トークン（`GITHUB_TOKEN` 環境変数 / `gitpush.toml` の `token = "..."`）を使い、認証なしで push。push 後に remote URL からトークンを自動削除
-- **リポジトリ選択** — 既存リポ一覧を GitHub API で取得し、数字で選択 / 0 で新規作成 / `q` で終了（トークンが必要）
-- **設定は TOML のみ** — すべての設定は `gitpush.toml`（プロジェクト + グローバル `~/.config/gitpush.toml`）で管理。対話式設定メニューは廃止
-- **メニュー操作** — 番号で選択、`q` でキャンセル終了（y/N プロンプトや自由入力には影響しません）
-- **非対話モード** — `--yes --public --repo NAME [--message ...]`
-- **グローバル設定** — `~/.config/gitpush.toml` をプロジェクト設定にマージ
-- **Docker / アンインストーラー** — `Dockerfile`、`uninstall.sh` / `uninstall.ps1`
+`~/.config/sgit/config.toml`:
 
-詳細は各フォルダの README を参照してください。`gitpush.toml.example` が設定例です。
+```toml
+lang = "ja"
+```
 
-## アップデートについて
+## ビルド
 
-`gitpush update` コマンドを実行することで、最新版へのアップデートを行うことができます。
-起動時に新しいバージョンが見つかった場合は警告が表示されるので、その際にこのコマンドを実行してください。
+```bash
+cargo build --release
+```
 
-もし手動で更新したい場合やコマンドがうまく動かない場合は、再度リポジトリを `git pull` するか、最新のインストーラー（`install.sh` または `install.ps1`）を再実行してスクリプトを上書きしてください。
-
-## 言語
-
-起動時に日本語 / English を選択できます。
+リリース版は x86_64-unknown-linux-musl の静的バイナリです。
 
 ## ライセンス
-[MIT LICENSE](./LICENSE)
-自由に使ってください。
+
+MIT
