@@ -1,7 +1,17 @@
 use std::io::IsTerminal;
 
 pub fn color_enabled(json: bool) -> bool {
-    !json && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    if json || std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    match crate::config::load_color() {
+        crate::config::ColorMode::Always => true,
+        crate::config::ColorMode::Never => false,
+        crate::config::ColorMode::Auto => {
+            std::io::stdout().is_terminal()
+                && std::env::var("TERM").map(|t| t != "dumb").unwrap_or(true)
+        }
+    }
 }
 
 pub fn paint(enabled: bool, code: &str, s: &str) -> String {

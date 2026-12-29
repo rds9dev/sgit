@@ -11,11 +11,65 @@ fn absolute_env(name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorMode {
+    pub fn parse(s: &str) -> Option<ColorMode> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Some(ColorMode::Auto),
+            "always" | "on" | "yes" | "true" => Some(ColorMode::Always),
+            "never" | "off" | "no" | "false" => Some(ColorMode::Never),
+            _ => None,
+        }
+    }
+    pub fn code(self) -> &'static str {
+        match self {
+            ColorMode::Auto => "auto",
+            ColorMode::Always => "always",
+            ColorMode::Never => "never",
+        }
+    }
+}
+
 pub fn config_path() -> Option<PathBuf> {
     if let Some(xdg) = absolute_env("XDG_CONFIG_HOME") {
         return Some(xdg.join("sgit").join("config.toml"));
     }
+    // Windows: %APPDATA%\sgit\config.toml (HOME is not standard there).
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = absolute_env("APPDATA") {
+            return Some(appdata.join("sgit").join("config.toml"));
+        }
+        if let Some(profile) = absolute_env("USERPROFILE") {
+            return Some(profile.join(".config").join("sgit").join("config.toml"));
+        }
+    }
     absolute_env("HOME").map(|home| home.join(".config").join("sgit").join("config.toml"))
+}
+
+/// True once the first-run setup has run (or a config from an older
+/// version exists, so existing users are not re-prompted).
+pub fn setup_done() -> bool {
+    let Some(path) = config_path() else {
+        return true;
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            parse_value(&content, "setup_done").is_some()
+                || parse_lang(&content).is_some()
+                || parse_auto_update(&content).is_some()
+                || parse_color(&content).is_some()
+        }
+        // Missing config = first run. Unreadable config: do not
+        // prompt (saving would fail anyway).
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 fn parse_value<'a>(content: &'a str, key: &str) -> Option<&'a str> {
@@ -47,6 +101,26 @@ pub fn parse_auto_update(content: &str) -> Option<bool> {
         "false" | "off" | "no" | "0" => Some(false),
         _ => None,
     }
+}
+
+pub fn parse_color(content: &str) -> Option<ColorMode> {
+    parse_value(content, "color").and_then(ColorMode::parse)
+}
+
+pub fn load_color() -> ColorMode {
+    if let Ok(v) = std::env::var("SGIT_COLOR") {
+        if let Some(mode) = ColorMode::parse(&v) {
+            return mode;
+        }
+    }
+    if let Some(path) = config_path() {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if let Some(mode) = parse_color(&content) {
+                return mode;
+            }
+        }
+    }
+    ColorMode::Auto
 }
 
 pub fn load_auto_update() -> bool {
@@ -131,14 +205,32 @@ fn read_existing_config(path: &std::path::Path) -> Result<String, String> {
 }
 
 pub fn save_lang(lang: Lang) -> Result<PathBuf, String> {
-    save_key("lang", &format!("\"{}\"", lang.code()))
+    save_keys(&[("lang", format!("\"{}\"", lang.code()))])
 }
 
 pub fn save_auto_update(on: bool) -> Result<PathBuf, String> {
-    save_key("auto_update", if on { "true" } else { "false" })
+    save_keys(&[("auto_update", if on { "true" } else { "false" }.to_string())])
 }
 
-fn save_key(key: &str, value: &str) -> Result<PathBuf, String> {
+pub fn save_color(mode: ColorMode) -> Result<PathBuf, String> {
+    save_keys(&[("color", format!("\"{}\"", mode.code()))])
+}
+
+/// First-run setup: all choices land in one write, so a failure
+/// cannot leave a half-configured file behind.
+pub fn save_setup(lang: Lang, color: ColorMode, auto_update: bool) -> Result<PathBuf, String> {
+    save_keys(&[
+        ("lang", format!("\"{}\"", lang.code())),
+        ("color", format!("\"{}\"", color.code())),
+        (
+            "auto_update",
+            if auto_update { "true" } else { "false" }.to_string(),
+        ),
+        ("setup_done", "true".to_string()),
+    ])
+}
+
+fn save_keys(pairs: &[(&str, String)]) -> Result<PathBuf, String> {
     let path = config_path()
         .ok_or_else(|| "HOME / XDG_CONFIG_HOME is not an absolute path".to_string())?;
     let dir = path
@@ -162,7 +254,10 @@ fn save_key(key: &str, value: &str) -> Result<PathBuf, String> {
         Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
     }
     let existing = read_existing_config(&path)?;
-    let body = merge_key(&existing, key, value);
+    let mut body = existing;
+    for (key, value) in pairs {
+        body = merge_key(&body, key, value);
+    }
 
     // Unpredictable temp name, created with O_EXCL: a pre-planted
     // symlink at a guessed name is never followed.
@@ -204,6 +299,12 @@ fn save_key(key: &str, value: &str) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
+    // Windows rename cannot replace an existing file. The target
+    // was already checked above (regular file, not a symlink).
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
@@ -236,7 +337,7 @@ mod tests {
         assert_eq!(read_existing_config(missing).unwrap(), "");
         // A directory is not "missing": reading it must error so the
         // save aborts instead of blanking an existing config.
-        assert!(read_existing_config(std::path::Path::new("/tmp")).is_err());
+        assert!(read_existing_config(&std::env::temp_dir()).is_err());
     }
 
     #[test]
@@ -249,6 +350,14 @@ mod tests {
             merge_key("lang = \"ja\"\n", "auto_update", "true"),
             "lang = \"ja\"\nauto_update = true\n"
         );
+    }
+
+    #[test]
+    fn parses_color() {
+        assert_eq!(parse_color("color = \"always\"\n"), Some(ColorMode::Always));
+        assert_eq!(parse_color("color = never\n"), Some(ColorMode::Never));
+        assert_eq!(parse_color("color = bogus\n"), None);
+        assert_eq!(ColorMode::parse("AUTO"), Some(ColorMode::Auto));
     }
 
     #[test]

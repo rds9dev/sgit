@@ -3,21 +3,18 @@ set -eu
 umask 022
 
 repo="rds9dev/sgit"
-asset="sgit-x86_64-unknown-linux-musl.tar.gz"
 version="${1:-${SGIT_VERSION:-latest}}"
 bin_dir="${SGIT_INSTALL_DIR:-${HOME:-}/.local/bin}"
 
-case "$(uname -s)" in
-  Linux) ;;
+# Linux / macOS, x86_64 / arm64. Windows uses install.ps1.
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64|Linux-amd64) asset="sgit-x86_64-unknown-linux-musl.tar.gz" ;;
+  Linux-aarch64|Linux-arm64) asset="sgit-aarch64-unknown-linux-musl.tar.gz" ;;
+  Darwin-x86_64) asset="sgit-x86_64-apple-darwin.tar.gz" ;;
+  Darwin-arm64) asset="sgit-aarch64-apple-darwin.tar.gz" ;;
   *)
-    echo "ごめん、今のリリースはLinux用だけです（このマシン: $(uname -s)）" >&2
-    exit 1
-    ;;
-esac
-case "$(uname -m)" in
-  x86_64|amd64) ;;
-  *)
-    echo "ごめん、今のリリースはx86_64 Linux用だけです（このマシン: $(uname -m)）" >&2
+    echo "ごめん、このOS/アーキテクチャ向けのリリースはありません（このマシン: $(uname -s) $(uname -m)）" >&2
+    echo "対応: Linux x86_64/aarch64、macOS x86_64/arm64。Windowsは install.ps1 を使ってください" >&2
     exit 1
     ;;
 esac
@@ -197,13 +194,17 @@ case ":$PATH:" in
     case "${SHELL:-}" in
       */zsh) rc="${HOME:-}/.zshrc" ;;
       */bash) rc="${HOME:-}/.bashrc" ;;
+      */fish) rc="${HOME:-}/.config/fish/config.fish" ;;
       *) rc="" ;;
     esac
     if [ -n "$rc" ] && [ -n "${HOME:-}" ]; then
       if [ -f "$rc" ] && { grep -qF "$bin_dir" "$rc" || grep -qF '$HOME/.local/bin' "$rc"; }; then
         echo "PATHの設定は$rcに既にあります"
       else
-        if [ "$bin_dir" = "${HOME:-}/.local/bin" ]; then
+        mkdir -p "$(dirname "$rc")"
+        if [ "${SHELL##*/}" = "fish" ]; then
+          line="fish_add_path '$bin_dir'"
+        elif [ "$bin_dir" = "${HOME:-}/.local/bin" ]; then
           line='export PATH="$HOME/.local/bin:$PATH"'
         else
           line="export PATH='$bin_dir':\"\$PATH\""
@@ -227,4 +228,4 @@ fi
 
 command -v git >/dev/null 2>&1 || echo "注意: gitが見つかりません。sgitを使うにはgitが必要です"
 command -v gh >/dev/null 2>&1 || echo "注意: ghが見つかりません。GitHub連携（init/pr/issue）には gh auth login が必要です"
-echo "完了。sgit go で始められます"
+echo "完了。まず sgit setup（初回は自動で始まります）、あとは sgit go で始められます"

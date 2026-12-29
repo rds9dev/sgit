@@ -7,7 +7,7 @@ When it finds something that looks like a secret (.env files, keys, token-shaped
 
 ## Install
 
-Linux (x86_64). Installs to `~/.local/bin/sgit` and sets up your PATH.
+Linux (x86_64/aarch64) and macOS (Intel/Apple Silicon). Installs to `~/.local/bin/sgit` and sets up your PATH (bash/zsh/fish).
 If the release has `SHA256SUMS`, the checksum is verified (older releases don't have one, so a 404 there warns and continues; any other download failure aborts).
 
 ```bash
@@ -21,7 +21,17 @@ curl -fsSL -o install.sh https://raw.githubusercontent.com/rds9dev/sgit/main/ins
 sh install.sh
 ```
 
-Pin a version with `sh install.sh v0.3.0`. Change the destination with `SGIT_INSTALL_DIR=/path/to/bin` (absolute paths only).
+Pin a version with `sh install.sh v1.0.0`. Change the destination with `SGIT_INSTALL_DIR=/path/to/bin` (absolute paths only).
+
+Windows (PowerShell; works from cmd too once installed):
+
+```powershell
+irm https://raw.githubusercontent.com/rds9dev/sgit/main/install.ps1 | iex
+```
+
+That installs to `%LOCALAPPDATA%\Programs\sgit` and adds it to your user PATH. Pin with `$env:SGIT_VERSION = "v1.0.0"` first.
+
+On first use, sgit runs a short setup dialog (language, color, auto update), starting in English. Run it again any time with `sgit setup`; scripts/agents never see it (`--json`/`--yes`/non-terminal shells skip it, `SGIT_NO_SETUP=1` opts out).
 
 ## Usage
 
@@ -34,6 +44,11 @@ sgit commit -m "fix"    # commit
 sgit push
 sgit pull
 sgit log                # history with commit ids
+sgit log --oneline      # id + subject only
+sgit log --graph        # branch graph
+sgit stash              # list stashes
+sgit stash push -m wip  # shelve changes (-u includes untracked)
+sgit stash pop          # bring them back
 sgit diff               # diff
 sgit branch             # list branches
 sgit branch feature     # switch (creating it if needed)
@@ -56,7 +71,11 @@ sgit pr                 # list pull requests
 sgit pr create          # create a pull request
 sgit issue              # list issues
 sgit setting lang ja    # display language: Japanese
+sgit setting color auto # color: auto | always | never
 sgit setting auto-update on  # auto update (checked in the background, once a day)
+sgit setup              # first-run setup dialog
+sgit completion zsh     # shell completions: bash|zsh|fish|powershell|cmd
+sgit help push          # usage for one command
 ```
 
 From scripts and AI agents, use `--yes` plus JSON:
@@ -93,11 +112,11 @@ Pass `--allow-secrets` only to override the check deliberately. Even then a warn
 
 This is pattern matching, not magic.
 
-- Unknown secret formats, split secrets (concatenation like `"ghp_" + "xxxx"`), and encoded secrets (base64, hex, reversed, encrypted) are not detected
+- Random high-entropy strings (20+ chars, mixed case + digits, entropy >= 4.5 bits/char) are flagged even without a known prefix; hex digests, UUIDs and lockfile integrity hashes pass. Split secrets (concatenation like `"ghp_" + "xxxx"`) and encoded secrets (base64, hex, reversed, encrypted) are not detected
 - Working-file checks in `go --dry-run` and `scan --worktree` cover up to 5MB per file; larger files stop the operation. Diff checks cover 10MB per diff and 32MB in total; beyond that, sgit stops
 - UTF-16/32 files are decoded and checked when they have a BOM, or when the NUL distribution identifies them as UTF-16. A BOM that fails to decode blocks. Unidentifiable binary content is not guaranteed
 - Already-pushed history is outside the normal push check (`scan --history` can look at it). A secret that was already pushed must be revoked/rotated, not just deleted
-- False positives happen. Override with `--allow-secrets` only for things that are really safe
+- False positives happen. Exclude them with a committed `.sgitignore` (`path:<glob>`, `kind:<kind>:<glob>`; `*` stays in one path segment, `**` crosses). Suppressions are counted and reported in output and JSON (`sgitignore_suppressed`), never silent; unreadable/too-large files cannot be suppressed. Or override once with `--allow-secrets` for things that are really safe
 
 ## Authentication
 
@@ -105,10 +124,11 @@ sgit holds no tokens. GitHub integration is delegated to the `gh` command after 
 
 ## Configuration
 
-`~/.config/sgit/config.toml` (or under `XDG_CONFIG_HOME` if it is an absolute path):
+`~/.config/sgit/config.toml` (or under `XDG_CONFIG_HOME` if it is an absolute path; `%APPDATA%\sgit\config.toml` on Windows):
 
 ```toml
 lang = "en"
+color = "auto"
 auto_update = false
 ```
 
@@ -120,7 +140,7 @@ With `auto_update = true`, sgit checks for a new release in the background at mo
 cargo build --release
 ```
 
-Releases are static x86_64-unknown-linux-musl binaries. No crate dependencies.
+Releases are prebuilt for Linux x86_64/aarch64 (musl), macOS x86_64/aarch64 and Windows x86_64. No crate dependencies. `sgit update` picks the right asset for your OS/architecture.
 
 ## License
 

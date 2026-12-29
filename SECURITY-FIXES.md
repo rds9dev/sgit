@@ -2,9 +2,19 @@
 
 監査で見つかった問題への対応状況。悪用手順は書かない。
 
-## 未リリース（v0.3.0開発分）
+## 未リリース（v1.0.0開発分）
 
-タグ／リリースはまだ打っていない。
+タグ／リリースはまだ打っていない（yutoレビュー後）。
+
+- 初回セットアップ対話（`sgit setup`、初回実行時に自動）: 英語から始まり、言語（en/ja）・色（auto/always/never、色見本付き）・自動アップデートを選ぶ。設定は1回の書き込みで保存（途中失敗で半端な設定を残さない）。`--json`/`--yes`/非ターミナルでは自動実行しない（エージェント・スクリプトを止めない）。`SGIT_NO_SETUP=1` で無効化。既存設定がある利用者は再プロンプトされない。
+- マルチプラットフォーム配布: Linux x86_64/aarch64（musl）、macOS x86_64/aarch64、Windows x86_64 の5アセットを matrix ビルドし、SHA256SUMS は全アセット分を1ファイルにまとめる。タグが main の祖先か・バージョン一致かの検証は verify ジョブに分離。CIも ubuntu/macos/windows でテスト。`sgit update` と `install.sh`（Linux/macOS）・`install.ps1`（Windows）はOS/アーキに合うアセットを選び、チェックサム照合・tarメンバー検証は従来通り。Windowsの設定は `%APPDATA%\sgit\config.toml`、実行中exeの置換は退避→入替、フック内パスは `/` 区切りに変換。
+- シェル補完 `sgit completion bash|zsh|fish|powershell|cmd`: cmd.exe にはプログラム補完がないため、cmd向け出力は doskey ショートカットのみで、その旨を明記（実補完はPowerShell）。
+- `sgit help <command>` / `sgit <command> --help`: コマンド別ヘルプ（英/日）。未知トピックは exit 2。
+- エントロピー検出: 既知プレフィックスがなくても、20文字以上・大小英字+数字・シャノンエントロピー4.5bit/文字以上・母音率が英語識別子らしくない文字列を検出する。hexダイジェスト（上限4.0bit）・UUID・lockfile integrity・data URI は除外。検出spanとマスクspanは同一関数を共有し、検出＝マスクを維持。大小英字を含まない未知形式（小文字+数字のみ等）は依然検出できない（誤検出回避とのトレードオフ）。
+- `.sgitignore`: `path:<glob>` / `kind:<kind>:<glob>` で誤検出を除外。未知ディレクティブは無効（fail-closed）、`scan_failed`/`scan_too_large` は除外不可。除外は無言ではなく、件数を人間向け出力とJSON（`sgitignore_suppressed`）に必ず出す。doctorがルール数・無効行数を報告する。リポジトリにコミットされるファイルなので、除外の追加自体が差分として見える。
+- `sgit log --oneline/--graph`、`sgit stash push|list|pop|apply|drop|show`: stash参照は `stash@{数字}` のみ許可（オプション注入不可）、dropは確認必須（既定No）、stashメッセージは秘密チェック、showのdiffはマスク表示。
+
+## v0.3.0（659bdb2、タグ未発行のままv1.0.0へ統合予定）
 
 - `sgit scan`（--staged/--worktree/--history/<rev-range>）: チェックだけを単体実行できる。範囲指定は検証してから rev-list に渡し、オプション注入はできない。見つかれば exit 3。
 - `sgit hook install/uninstall`: pre-commit（ステージ済み）と pre-push（送る範囲ちょうど）を入れる。sgit以外が入れたフックは上書き・削除しない。symlinkのフックも触らない。hooksPathがディレクトリでない場合は止める。--no-verify で回避可能な点はREADMEに明記。
@@ -109,8 +119,7 @@
 
 ### 未対応・既知の限界
 
-- パターンマッチ方式のため、未知形式の秘密や分割・符号化された秘密は検出できない。
+- パターンマッチ＋エントロピー方式のため、大小英字を含まない未知形式や、分割・符号化された秘密は検出できない。
 - マージコミットは第一親との差分で見る。マージで持ち込まれた内容は、元のコミットが push 待ちならそちらで検出される。
 - すでに push 済みの履歴はスキャン対象外（push 済みの秘密は失効・ローテーションが必要）。
 - チェックサムは署名ではない。リリース自体の信頼は GitHub アカウントの保護に依存する。
-- Windows / macOS / ARM 向けバイナリはない。

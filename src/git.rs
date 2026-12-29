@@ -9,6 +9,7 @@ pub fn set_root(root: &str) {
     if let Ok(mut slot) = ROOT.lock() {
         *slot = Some(root.to_string());
     }
+    scan::load_sgitignore(root);
 }
 
 fn root() -> Option<String> {
@@ -523,7 +524,7 @@ fn scan_commits(commits: &[String], head: &str) -> Result<Vec<Finding>, String> 
         ));
     }
     findings.extend(scan::scan_file_names(&files_at(head)?, "tracked_secret"));
-    Ok(scan::dedupe(findings))
+    Ok(scan::dedupe(scan::filter_ignored(findings)))
 }
 
 /// Scan every commit the verified push plan would send: added

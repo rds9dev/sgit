@@ -7,7 +7,7 @@ gitをもっと分かりやすくするCLI。gituiみたいなTUIが苦手な人
 
 ## インストール
 
-Linux（x86_64）用。`~/.local/bin/sgit` に入れて、PATHも通します。
+Linux（x86_64/aarch64）と macOS（Intel/Apple Silicon）用。`~/.local/bin/sgit` に入れて、PATHも通します（bash/zsh/fish）。
 リリースに `SHA256SUMS` がある場合はチェックサムを照合します（旧リリースにはないので、404のときだけ警告して続行します。取得に失敗した場合は中止します）。
 
 ```bash
@@ -21,7 +21,17 @@ curl -fsSL -o install.sh https://raw.githubusercontent.com/rds9dev/sgit/main/ins
 sh install.sh
 ```
 
-バージョンを指定するなら `sh install.sh v0.3.0`。インストール先を変えるなら `SGIT_INSTALL_DIR=/path/to/bin`（絶対パスのみ）。
+バージョンを指定するなら `sh install.sh v1.0.0`。インストール先を変えるなら `SGIT_INSTALL_DIR=/path/to/bin`（絶対パスのみ）。
+
+Windows（PowerShell。入れたあとは cmd でも使えます）:
+
+```powershell
+irm https://raw.githubusercontent.com/rds9dev/sgit/main/install.ps1 | iex
+```
+
+`%LOCALAPPDATA%\Programs\sgit` に入れて、ユーザーのPATHに追加します。バージョン固定は先に `$env:SGIT_VERSION = "v1.0.0"`。
+
+初回実行時に、短いセットアップ対話（言語・色・自動アップデート）が英語から始まります。`sgit setup` でいつでもやり直せます。スクリプト/AIエージェントには出ません（`--json`/`--yes`/非ターミナルでは省略、`SGIT_NO_SETUP=1` で無効化）。
 
 ## 使い方
 
@@ -34,6 +44,11 @@ sgit commit -m "fix"    # コミット
 sgit push
 sgit pull
 sgit log                # 履歴（コミットID付き）
+sgit log --oneline      # ID+件名のみ
+sgit log --graph        # ブランチグラフ
+sgit stash              # stash一覧
+sgit stash push -m wip  # 変更を一時退避（-uで未追跡も）
+sgit stash pop          # 戻す
 sgit diff               # 差分
 sgit branch             # ブランチ一覧
 sgit branch feature     # 切り替え（なければ作って切り替え）
@@ -56,7 +71,11 @@ sgit pr                 # Pull Request一覧
 sgit pr create          # Pull Request作成
 sgit issue              # Issue一覧
 sgit setting lang en    # 表示言語を英語に
+sgit setting color auto # 色: auto | always | never
 sgit setting auto-update on  # 自動アップデート（1日1回、裏で確認）
+sgit setup              # 初回セットアップ対話
+sgit completion zsh     # シェル補完: bash|zsh|fish|powershell|cmd
+sgit help push          # コマンドごとの使い方
 ```
 
 スクリプトやAIエージェントからは確認なし＋JSONで:
@@ -93,11 +112,11 @@ sgit scan --staged --json
 
 パターンマッチ方式なので、万能ではありません。
 
-- 未知形式の秘密、分割された秘密（`"ghp_" + "xxxx"` のような連結）、符号化された秘密（base64・hex・逆順・暗号化）は検出できません
+- プレフィックス不明でも、ランダムな高エントロピー文字列（20文字以上、大小英字+数字、エントロピー4.5bit/文字以上）は検出します。hexダイジェスト・UUID・lockfileのintegrityハッシュは通ります。分割された秘密（`"ghp_" + "xxxx"` のような連結）や符号化された秘密（base64・hex・逆順・暗号化）は検出できません
 - `go --dry-run` と `scan --worktree` の作業ファイルチェックは1ファイル5MBまでです。超えたら止まります。差分チェックは1件10MB・合計32MBまでで、超えたら止まります
 - UTF-16/32のファイルは、BOMがある場合と、NULの分布からUTF-16と判定できる場合にデコードしてチェックします。BOMがあってデコードできない場合は止まります。判定できないバイナリの中身までは保証しません
 - すでにpush済みの履歴は通常のpushチェック対象外です（`scan --history` では見られます）。pushしてしまった秘密は、消すだけでなく失効・ローテーションしてください
-- 誤検出もあります。本当に安全なものだけ `--allow-secrets` で上書きしてください
+- 誤検出もあります。コミットする `.sgitignore`（`path:<glob>`、`kind:<kind>:<glob>`。`*` は1セグメント内、`**` は跨ぐ）で除外でき、除外件数は出力とJSON（`sgitignore_suppressed`）に必ず出ます。読めない/大きすぎるファイルは除外できません。一回だけなら本当に安全なものに限り `--allow-secrets` で上書きしてください
 
 ## 認証
 
@@ -105,10 +124,11 @@ sgit scan --staged --json
 
 ## 設定
 
-`~/.config/sgit/config.toml`（`XDG_CONFIG_HOME` が絶対パスならそちら）:
+`~/.config/sgit/config.toml`（`XDG_CONFIG_HOME` が絶対パスならそちら。Windowsは `%APPDATA%\sgit\config.toml`）:
 
 ```toml
 lang = "ja"
+color = "auto"
 auto_update = false
 ```
 
@@ -120,7 +140,7 @@ auto_update = false
 cargo build --release
 ```
 
-リリース版は x86_64-unknown-linux-musl の静的バイナリです。依存クレートはありません。
+リリース版は Linux x86_64/aarch64（musl）、macOS x86_64/aarch64、Windows x86_64 向けです。依存クレートはありません。`sgit update` はOS/アーキに合うアセットを選びます。
 
 ## ライセンス
 

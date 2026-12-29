@@ -7,6 +7,171 @@ pub struct Finding {
     pub kind: &'static str,
 }
 
+/// .sgitignore: explicit, committed false-positive suppression.
+/// One rule per line:
+///   path:<glob>          suppress findings in matching files
+///   kind:<kind>:<glob>   suppress only that finding kind
+///   <glob>               same as path:<glob>
+/// Globs: `*` within a path segment, `**` across segments, `?`
+/// one non-separator character. A pattern without `/` also matches
+/// the base name. Suppression is never silent: the count is kept
+/// and reported in scan/blocked output and JSON.
+#[derive(Debug, Clone)]
+pub struct IgnoreRule {
+    pub kind: Option<String>,
+    pub glob: String,
+}
+
+pub fn parse_sgitignore(content: &str) -> (Vec<IgnoreRule>, usize) {
+    let mut rules = Vec::new();
+    let mut invalid = 0usize;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if rules.len() >= 500 {
+            invalid += 1;
+            continue;
+        }
+        let rule = if let Some(glob) = line.strip_prefix("path:") {
+            Some(IgnoreRule { kind: None, glob: glob.trim().to_string() })
+        } else if let Some(rest) = line.strip_prefix("kind:") {
+            rest.split_once(':').map(|(kind, glob)| IgnoreRule {
+                kind: Some(kind.trim().to_string()),
+                glob: glob.trim().to_string(),
+            })
+        } else if line.contains(':') && !line.contains('/') {
+            // Unknown directive (allow:, regex:, ...): fail closed,
+            // the rule does nothing.
+            None
+        } else {
+            Some(IgnoreRule { kind: None, glob: line.to_string() })
+        };
+        match rule {
+            Some(r) if !r.glob.is_empty() && r.glob.len() <= 512 => rules.push(r),
+            _ => invalid += 1,
+        }
+    }
+    (rules, invalid)
+}
+
+fn glob_match(pattern: &str, path: &str) -> bool {
+    fn inner(p: &[u8], s: &[u8]) -> bool {
+        if p.is_empty() {
+            return s.is_empty();
+        }
+        if p.starts_with(b"**/") {
+            // **/ matches zero or more leading segments.
+            if inner(&p[3..], s) {
+                return true;
+            }
+            return match s.iter().position(|b| *b == b'/') {
+                Some(i) => inner(p, &s[i + 1..]),
+                None => false,
+            };
+        }
+        if p == b"**" {
+            return true;
+        }
+        if p[0] == b'*' {
+            // * stays inside one segment.
+            let rest = &p[1..];
+            let mut i = 0;
+            loop {
+                if inner(rest, &s[i..]) {
+                    return true;
+                }
+                if i >= s.len() || s[i] == b'/' {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        if s.is_empty() {
+            return false;
+        }
+        if p[0] == b'?' {
+            return s[0] != b'/' && inner(&p[1..], &s[1..]);
+        }
+        p[0] == s[0] && inner(&p[1..], &s[1..])
+    }
+    let path = path.replace('\\', "/");
+    if inner(pattern.as_bytes(), path.as_bytes()) {
+        return true;
+    }
+    if !pattern.contains('/') {
+        let base = path.rsplit('/').next().unwrap_or(&path);
+        return inner(pattern.as_bytes(), base.as_bytes());
+    }
+    false
+}
+
+impl IgnoreRule {
+    pub fn matches(&self, finding: &Finding) -> bool {
+        if let Some(kind) = &self.kind {
+            if kind != finding.kind {
+                return false;
+            }
+        }
+        // Labels like "(commit message)" are not paths; only an
+        // explicit kind rule with a matching glob can suppress them.
+        glob_match(&self.glob, &finding.file)
+    }
+}
+
+static IGNORE_RULES: std::sync::Mutex<Vec<IgnoreRule>> = std::sync::Mutex::new(Vec::new());
+static SUPPRESSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Load <root>/.sgitignore. Missing file = no rules. Oversized or
+/// unreadable file = no rules (fail closed, doctor reports it).
+pub fn load_sgitignore(root: &str) -> (usize, usize) {
+    let path = Path::new(root).join(".sgitignore");
+    let (rules, invalid) = match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() && m.len() <= 65_536 => {
+            match std::fs::read_to_string(&path) {
+                Ok(content) => parse_sgitignore(&content),
+                Err(_) => (Vec::new(), 1),
+            }
+        }
+        Ok(_) => (Vec::new(), 1),
+        Err(_) => (Vec::new(), 0),
+    };
+    let count = rules.len();
+    if let Ok(mut slot) = IGNORE_RULES.lock() {
+        *slot = rules;
+    }
+    (count, invalid)
+}
+
+pub fn suppressed_count() -> usize {
+    SUPPRESSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Drop findings matched by .sgitignore, counting every drop so
+/// the caller can report it. scan_failed / scan_too_large are
+/// never suppressed: an unscanned file is not a false positive.
+pub fn filter_ignored(findings: Vec<Finding>) -> Vec<Finding> {
+    let rules = match IGNORE_RULES.lock() {
+        Ok(slot) => slot.clone(),
+        Err(_) => return findings,
+    };
+    if rules.is_empty() {
+        return findings;
+    }
+    let mut kept = Vec::new();
+    for f in findings {
+        if matches!(f.kind, "scan_failed" | "scan_too_large")
+            || !rules.iter().any(|r| r.matches(&f))
+        {
+            kept.push(f);
+        } else {
+            SUPPRESSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    kept
+}
+
 fn base_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -1140,6 +1305,116 @@ fn has_assignment_secret(line: &str) -> bool {
     false
 }
 
+fn shannon_entropy(s: &str) -> f64 {
+    let mut counts = [0usize; 128];
+    let mut n = 0usize;
+    for b in s.bytes() {
+        if b < 128 {
+            counts[b as usize] += 1;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    counts
+        .iter()
+        .filter(|c| **c > 0)
+        .map(|c| {
+            let p = *c as f64 / n as f64;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+/// Spans of high-entropy strings: unknown-format secrets that no
+/// prefix pattern knows. Deliberately conservative to avoid flagging
+/// ordinary code: length >= 20, upper+lower+digit, entropy >= 4.5
+/// bits/char (hex digests cap at 4.0, so SHAs/UUIDs pass), and a
+/// vowel ratio unlike English identifiers. Lockfile integrity
+/// hashes and data: URIs are excluded (encoded content is a
+/// documented non-goal). Shared by detection and masking.
+pub fn high_entropy_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\n', '\r']);
+        let lower = content.to_ascii_lowercase();
+        let skip_line = lower.contains("integrity")
+            || lower.contains("data:image")
+            || lower.contains(";base64,");
+        if !skip_line {
+            let bytes = content.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let is_candidate = |b: u8| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'/' | b'=')
+                };
+                if !is_candidate(bytes[i]) {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < bytes.len() && is_candidate(bytes[i]) {
+                    i += 1;
+                }
+                // Trim separators/padding glued to either end.
+                let mut s = start;
+                let mut e = i;
+                while s < e && matches!(bytes[s], b'_' | b'-' | b'+' | b'/' | b'=') {
+                    s += 1;
+                }
+                while e > s && matches!(bytes[e - 1], b'_' | b'-' | b'+' | b'/') {
+                    e -= 1;
+                }
+                if e - s < 20 {
+                    continue;
+                }
+                let cand = &content[s..e];
+                // sha512-<base64> style integrity values.
+                let before = &lower[..s];
+                if ["sha512-", "sha384-", "sha256-", "sha1-", "md5-"]
+                    .iter()
+                    .any(|p| before.ends_with(p))
+                {
+                    continue;
+                }
+                let upper = cand.bytes().filter(|b| b.is_ascii_uppercase()).count();
+                let lower_n = cand.bytes().filter(|b| b.is_ascii_lowercase()).count();
+                let digit = cand.bytes().filter(|b| b.is_ascii_digit()).count();
+                if upper < 2 || lower_n < 2 || digit < 2 {
+                    continue;
+                }
+                // A path-like run (a/b/c) without base64 symbols is
+                // code, not a secret, unless it is very long.
+                if cand.contains('/')
+                    && !cand.contains('+')
+                    && !cand.contains('=')
+                    && cand.len() < 32
+                {
+                    continue;
+                }
+                let letters = upper + lower_n;
+                let vowels = cand
+                    .bytes()
+                    .filter(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'A' | b'E' | b'I' | b'O' | b'U'))
+                    .count();
+                if letters > 0 && vowels * 100 > letters * 35 {
+                    continue;
+                }
+                if placeholder_quoted(cand) || placeholder(cand) {
+                    continue;
+                }
+                if shannon_entropy(cand) >= 4.5 {
+                    spans.push((offset + s, offset + e));
+                }
+            }
+        }
+        offset += line.len();
+    }
+    spans
+}
+
 pub fn scan_line(line: &str) -> bool {
     // NULs from UTF-16 content that reached here undecoded must not
     // break token shapes apart.
@@ -1168,7 +1443,7 @@ pub fn scan_line(line: &str) -> bool {
             return true;
         }
     }
-    has_assignment_secret(line)
+    has_assignment_secret(line) || !high_entropy_spans(line).is_empty()
 }
 
 /// Stateful line scanner for multi-line value forms that a single
@@ -1322,7 +1597,7 @@ pub fn scan_file_names(files: &[String], kind: &'static str) -> Vec<Finding> {
     // Both the file-name pattern (.env, id_rsa, ...) and a secret
     // value inside the path itself (a file or directory named
     // after a token) are published by a push.
-    files
+    let findings: Vec<Finding> = files
         .iter()
         .filter_map(|f| {
             if is_secret_file(f) {
@@ -1341,7 +1616,8 @@ pub fn scan_file_names(files: &[String], kind: &'static str) -> Vec<Finding> {
                 None
             }
         })
-        .collect()
+        .collect::<Vec<_>>();
+    filter_ignored(findings)
 }
 
 pub fn scan_text(text: &str, label: &str) -> Vec<Finding> {
@@ -1468,7 +1744,7 @@ pub fn scan_diff(diff: &str) -> Vec<Finding> {
             line_no += 1;
         }
     }
-    findings
+    filter_ignored(findings)
 }
 
 /// Decode UTF-16/32 content when it clearly is that encoding.
@@ -1637,7 +1913,7 @@ pub fn scan_working_files(root: &str, files: &[String]) -> Vec<Finding> {
             }
         }
     }
-    findings
+    filter_ignored(findings)
 }
 
 
@@ -1646,7 +1922,9 @@ pub fn scan_working_files(root: &str, files: &[String]) -> Vec<Finding> {
 /// scanner so masking cannot lag behind detection.
 pub fn mask_secrets(s: &str) -> String {
     let bytes = s.as_bytes();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    // High-entropy values are masked by the same spans the
+    // detector flags, so detection never outruns masking.
+    let mut ranges: Vec<(usize, usize)> = high_entropy_spans(s);
     let lower = s.to_ascii_lowercase();
 
     // Authorization: Bearer/Basic <token>
@@ -2449,5 +2727,56 @@ mod tests {
         // unclosed opener in hunk 1 must not flag hunk 2 lines.
         let diff = "+++ b/a.py\n@@ -0,0 +1,1 @@\n+password = \"\"\"\n@@ -10,0 +20,1 @@\n+ordinary_value_here\n";
         assert!(scan_diff(diff).is_empty(), "{:?}", scan_diff(diff));
+    }
+
+    #[test]
+    fn high_entropy_detection_and_masking() {
+        let secret = "xK9mP2qR7vN4wL8zB3cF6hJ1";
+        assert!(scan_line(&format!("let x = \"{secret}\";")));
+        assert!(scan_line(&format!("value: {secret}")));
+        assert!(!mask_secrets(&format!("let x = \"{secret}\";")).contains(secret));
+        // Ordinary code, digests and ids must pass.
+        for clean in [
+            "let task = \"task-1234567890abcdefghijklmnopqrst\";",
+            "fn getUserProfileById123456() {}",
+            "let name = \"myVeryLongVariableName123\";",
+            "commit 0123456789abcdef0123456789abcdef01234567",
+            "id = \"550e8400-e29b-41d4-a716-446655440000\"",
+            "checksum = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"",
+            "let s = \"SGVsbG8gV29ybGQhSGVsbG8=\";",
+            "path = \"src/components/UserProfileCard\"",
+        ] {
+            assert!(!scan_line(clean), "{clean}");
+        }
+        // Lockfile integrity hashes are not secrets.
+        let integrity = format!(
+            "\"integrity\": \"sha512-{}{}==\"",
+            "xK9mP2qR7vN4wL8zB3cF6hJ1",
+            "aB3dE6gH9jK2mN5pQ7rS9tUv"
+        );
+        assert!(!scan_line(&integrity));
+    }
+
+    #[test]
+    fn sgitignore_rules() {
+        let (rules, invalid) = parse_sgitignore(
+            "# comment\npath:tests/fixtures/**\n*.snap\nkind:secret_value:docs/*.md\nallow:whatever\npath:\n",
+        );
+        assert_eq!(rules.len(), 3);
+        assert_eq!(invalid, 2);
+        let f = |file: &str, kind: &'static str| Finding {
+            file: file.to_string(),
+            line: Some(1),
+            kind,
+        };
+        assert!(rules[0].matches(&f("tests/fixtures/a/b.txt", "secret_value")));
+        assert!(!rules[0].matches(&f("tests/other.txt", "secret_value")));
+        assert!(rules[1].matches(&f("src/x.snap", "secret_value")));
+        assert!(rules[2].matches(&f("docs/a.md", "secret_value")));
+        assert!(!rules[2].matches(&f("docs/a.md", "secret_file")));
+        assert!(!rules[2].matches(&f("docs/sub/a.md", "secret_value")));
+        assert!(glob_match("**/*.lock", "a/b/c.lock"));
+        assert!(glob_match("**/*.lock", "c.lock"));
+        assert!(!glob_match("src/*.rs", "src/sub/a.rs"));
     }
 }

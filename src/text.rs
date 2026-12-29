@@ -241,6 +241,27 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         "setting_auto_update" => ("自動アップデート", "Auto update"),
         "on" => ("オン", "on"),
         "off" => ("オフ", "off"),
+        "setting_color" => ("色", "Color"),
+        "high_entropy" => ("ランダムな文字列（秘密情報かも）", "high-entropy string (possible secret)"),
+        "sgitignore_suppressed" => (
+            ".sgitignore により除外された検出",
+            "findings suppressed by .sgitignore",
+        ),
+        "setup_done_msg" => ("セットアップ完了", "Setup complete"),
+        "setup_need_terminal" => (
+            "セットアップは対話ターミナルで実行してください（--yes でデフォルト保存もできます）。",
+            "Run setup in an interactive terminal (or pass --yes to save defaults).",
+        ),
+        "stash_saved" => ("stashしました。", "Stashed."),
+        "stash_empty" => ("stashはありません。", "No stashes."),
+        "stash_nothing" => ("stashする変更がありません。", "Nothing to stash."),
+        "stash_popped" => ("stashを戻しました。", "Stash popped."),
+        "stash_applied" => ("stashを適用しました。", "Stash applied."),
+        "stash_dropped" => ("stashを消しました", "Dropped stash"),
+        "stash_drop_confirm" => (
+            "このstashを消しますか？ 元に戻せません。 [y/N] ",
+            "Drop this stash? This cannot be undone. [y/N] ",
+        ),
         _ => ("", ""),
     };
     match lang {

@@ -1,4 +1,5 @@
 mod config;
+mod extra;
 mod git;
 mod out;
 mod scan;
@@ -27,6 +28,9 @@ struct Opts {
     push: bool,
     help: bool,
     version: bool,
+    oneline: bool,
+    graph: bool,
+    untracked: bool,
     message: Option<String>,
     title: Option<String>,
     body: Option<String>,
@@ -92,6 +96,15 @@ impl Ctx {
             );
         }
     }
+    fn print_suppressed(&self) {
+        let n = scan::suppressed_count();
+        if n > 0 {
+            eprintln!(
+                "{}: {n}",
+                out::yellow(self.color, self.t("sgitignore_suppressed"))
+            );
+        }
+    }
     fn findings_json(&self, findings: &[Finding]) -> String {
         let items: Vec<String> = findings
             .iter()
@@ -113,15 +126,17 @@ impl Ctx {
     fn blocked_extra(&self, findings: &[Finding], extra_json: Option<&str>) -> ExitCode {
         if self.opts.json {
             println!(
-                "{{\"ok\":false,\"command\":{},\"blocked\":true,\"error\":{},\"error_code\":\"secret_blocked\",\"findings\":{},\"exit_code\":3{}}}",
+                "{{\"ok\":false,\"command\":{},\"blocked\":true,\"error\":{},\"error_code\":\"secret_blocked\",\"findings\":{},\"sgitignore_suppressed\":{},\"exit_code\":3{}}}",
                 out::json_str(&self.command),
                 out::json_str(self.t("secret_blocked")),
                 self.findings_json(findings),
+                scan::suppressed_count(),
                 extra_json.map(|e| format!(",{e}")).unwrap_or_default()
             );
         } else {
             eprintln!("{}", out::red(self.color, self.t("secret_blocked")));
             self.print_findings(findings);
+            self.print_suppressed();
             for hint in self.blocked_hints(findings) {
                 eprintln!("{hint}");
             }
@@ -334,6 +349,9 @@ fn parse_args(args: &[String]) -> Result<(String, Vec<String>, Opts), String> {
             "--check" => opts.check = true,
             "--push" => opts.push = true,
             "-d" | "--delete" => opts.delete = true,
+            "--oneline" => opts.oneline = true,
+            "--graph" => opts.graph = true,
+            "-u" | "--include-untracked" => opts.untracked = true,
             "--help" | "-h" => opts.help = true,
             "--version" | "-V" => opts.version = true,
             "-m" | "--message" => opts.message = Some(value(&mut i)?),
@@ -382,7 +400,7 @@ fn validate(ctx: &Ctx, positional: &[String]) -> Result<(), ExitCode> {
         "add" | "unstage" => (usize::MAX, &[]),
         "commit" => (0, &["allow-secrets", "message"]),
         "push" => (0, &["allow-secrets"]),
-        "log" => (0, &["count"]),
+        "log" => (0, &["count", "oneline", "graph"]),
         "diff" => (0, &["staged"]),
         "branch" => (2, &["delete", "allow-secrets"]),
         "init" => (
@@ -394,8 +412,12 @@ fn validate(ctx: &Ctx, positional: &[String]) -> Result<(), ExitCode> {
         "scan" => (1, &["allow-secrets", "staged", "worktree", "history"]),
         "hook" | "hooks" => (1, &[]),
         "doctor" => (0, &[]),
+        "setup" => (0, &[]),
+        "completion" | "completions" => (1, &[]),
+        "stash" => (2, &["message", "include-untracked", "allow-secrets"]),
         "update" => (1, &["check"]),
-        "help" | "version" | "" => (0, &[]),
+        "help" => (1, &[]),
+        "version" | "" => (0, &[]),
         _ => return Ok(()),
     };
     let used: &[(&str, bool)] = &[
@@ -414,6 +436,9 @@ fn validate(ctx: &Ctx, positional: &[String]) -> Result<(), ExitCode> {
         ("body", o.body.is_some()),
         ("description", o.description.is_some()),
         ("count", o.count_set),
+        ("oneline", o.oneline),
+        ("graph", o.graph),
+        ("include-untracked", o.untracked),
     ];
     for (name, is_used) in used {
         if *is_used && !allow.contains(name) {
@@ -453,7 +478,8 @@ sgit - gitをもっと分かりやすく。秘密情報の誤pushも止めます
   sgit unstage [file...]  ステージから外す（省略で全部）
   sgit commit -m \"msg\"    コミット
   sgit push / pull        push / pull
-  sgit log [-n 10]        履歴（コミットID付き）
+  sgit log [-n 10] [--oneline|--graph] 履歴（コミットID付き）
+  sgit stash [push|list|pop|apply|drop] 変更を一時退避
   sgit diff [--staged]    差分を見る
   sgit branch [name]      一覧、または切り替え（なければ作る）
   sgit branch switch|create|delete <name>
@@ -464,7 +490,10 @@ sgit - gitをもっと分かりやすく。秘密情報の誤pushも止めます
   sgit hook install|uninstall|status  git直接利用にもチェックを入れる
   sgit doctor             環境・設定の診断
   sgit update [--check]   最新版へアップデート
-  sgit setting [lang ja|en|auto-update on|off] 設定
+  sgit setting [lang ja|en|color auto|always|never|auto-update on|off] 設定
+  sgit setup              初回セットアップ（言語・色・自動アップデート）
+  sgit completion bash|zsh|fish|powershell|cmd  シェル補完を出力
+  sgit help <command>     コマンドごとの使い方
 
 共通オプション:
   --yes            確認なしで実行（AI・スクリプト向け。これがないと確認が必要な操作は非対話環境でエラー）
@@ -473,7 +502,7 @@ sgit - gitをもっと分かりやすく。秘密情報の誤pushも止めます
   --dry-run        goの予行演習（何も変更しない）
   --lang ja|en     表示言語
 
-秘密情報チェックは、ステージ済みの変更だけでなく、push待ちの全コミット（追加行・ファイル名・コミットメッセージ・作者情報）とブランチ名に対して行います。push先は全部ls-remoteで確認し、どれか食い違えば全履歴をチェックします。タグはpushしません。分割・符号化された秘密や未知形式は検出できません。
+秘密情報チェックは、ステージ済みの変更だけでなく、push待ちの全コミット（追加行・ファイル名・コミットメッセージ・作者情報）とブランチ名に対して行います。push先は全部ls-remoteで確認し、どれか食い違えば全履歴をチェックします。タグはpushしません。ランダムな高エントロピー文字列も検出します。分割・符号化された秘密は検出できません。誤検出は .sgitignore（path:<glob>）で除外でき、除外件数は表示されます。
 "
         .to_string(),
         Lang::En => "\
@@ -486,7 +515,8 @@ Usage:
   sgit unstage [file...]  unstage changes (all if omitted)
   sgit commit -m \"msg\"    commit
   sgit push / pull        push / pull
-  sgit log [-n 10]        history with commit ids
+  sgit log [-n 10] [--oneline|--graph] history with commit ids
+  sgit stash [push|list|pop|apply|drop] shelve changes for later
   sgit diff [--staged]    show diff
   sgit branch [name]      list, or switch (creating it if needed)
   sgit branch switch|create|delete <name>
@@ -497,7 +527,10 @@ Usage:
   sgit hook install|uninstall|status  check plain git commit/push too
   sgit doctor             diagnose environment and settings
   sgit update [--check]   update to the latest release
-  sgit setting [lang ja|en|auto-update on|off] settings
+  sgit setting [lang ja|en|color auto|always|never|auto-update on|off] settings
+  sgit setup              first-run setup (language, color, auto update)
+  sgit completion bash|zsh|fish|powershell|cmd  print shell completions
+  sgit help <command>     usage for one command
 
 Common options:
   --yes            run without confirmation (for AI agents and scripts; without it, operations that need confirmation fail in non-interactive shells)
@@ -506,7 +539,7 @@ Common options:
   --dry-run        rehearse `go` without changing anything
   --lang ja|en     display language
 
-The secret check covers staged changes, every unpushed commit (added lines, file names, commit messages and author identity) and the branch name. Every push destination is verified with ls-remote; on any mismatch the whole history is scanned. Tags are never pushed. Split or encoded secrets and unknown formats cannot be detected.
+The secret check covers staged changes, every unpushed commit (added lines, file names, commit messages and author identity) and the branch name. Every push destination is verified with ls-remote; on any mismatch the whole history is scanned. Tags are never pushed. Random high-entropy strings are flagged too. Split or encoded secrets cannot be detected. False positives can be excluded via .sgitignore (path:<glob>); suppressions are counted and reported.
 "
         .to_string(),
     }
@@ -1016,6 +1049,24 @@ fn cmd_log(ctx: &Ctx) -> ExitCode {
         return code;
     }
     let count = format!("-{}", ctx.opts.count);
+    // Graph output is presentation text; JSON still carries the
+    // structured commit list below plus the masked graph.
+    let graph_text = if ctx.opts.graph {
+        match git::out(&[
+            "log",
+            &count,
+            "--graph",
+            "--decorate",
+            "--pretty=format:%h %s",
+        ]) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")))
+            }
+        }
+    } else {
+        None
+    };
     let text = match git::out(&[
         "log",
         &count,
@@ -1041,9 +1092,20 @@ fn cmd_log(ctx: &Ctx) -> ExitCode {
             })
             .collect();
         println!(
-            "{{\"ok\":true,\"command\":\"log\",\"commits\":[{}]}}",
+            "{{\"ok\":true,\"command\":\"log\",\"oneline\":{},\"graph\":{},\"commits\":[{}]}}",
+            ctx.opts.oneline,
+            graph_text
+                .as_ref()
+                .map(|g| out::json_str(&out::clean(g)))
+                .unwrap_or_else(|| "null".to_string()),
             items.join(",")
         );
+        return ExitCode::SUCCESS;
+    }
+    if let Some(graph) = &graph_text {
+        for line in graph.lines() {
+            println!("{}", out::clean(line));
+        }
         return ExitCode::SUCCESS;
     }
     for line in text.lines() {
@@ -1052,13 +1114,21 @@ fn cmd_log(ctx: &Ctx) -> ExitCode {
         let date = p.next().unwrap_or("");
         let author = p.next().unwrap_or("");
         let subject = p.next().unwrap_or("");
-        println!(
-            "{} {} {} {}",
-            out::yellow(ctx.color, id),
-            out::cyan(ctx.color, date),
-            out::clean(author),
-            out::clean(subject)
-        );
+        if ctx.opts.oneline {
+            println!(
+                "{} {}",
+                out::yellow(ctx.color, id),
+                out::clean(subject)
+            );
+        } else {
+            println!(
+                "{} {} {} {}",
+                out::yellow(ctx.color, id),
+                out::cyan(ctx.color, date),
+                out::clean(author),
+                out::clean(subject)
+            );
+        }
     }
     ExitCode::SUCCESS
 }
@@ -1940,6 +2010,251 @@ fn cmd_pr_issue(ctx: &Ctx, kind: &str, args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_setup(ctx: &Ctx) -> ExitCode {
+    let interactive = !ctx.opts.json
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    if !interactive {
+        if !ctx.opts.yes {
+            return ctx.fail_code(2, "confirmation_required", ctx.t("setup_need_terminal"));
+        }
+        // Defaults: English unless --lang said otherwise.
+        let lang = ctx.opts.lang.unwrap_or(Lang::En);
+        return match config::save_setup(lang, config::ColorMode::Auto, false) {
+            Ok(path) => {
+                if ctx.opts.json {
+                    println!(
+                        "{{\"ok\":true,\"command\":\"setup\",\"lang\":{},\"color\":\"auto\",\"auto_update\":false,\"path\":{}}}",
+                        out::json_str(lang.code()),
+                        out::json_str(&out::clean(&path.to_string_lossy()))
+                    );
+                } else {
+                    println!(
+                        "{}: lang={} color=auto auto_update=off ({})",
+                        out::green(ctx.color, ctx.t("setup_done_msg")),
+                        lang.code(),
+                        out::clean(&path.to_string_lossy())
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => ctx.fail_code(1, "config_failed", &e),
+        };
+    }
+    match extra::run_setup_dialog() {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => ctx.fail_code(1, "config_failed", &e),
+    }
+}
+
+fn cmd_completion(ctx: &Ctx, args: &[String]) -> ExitCode {
+    let Some(shell) = args.first() else {
+        return ctx.usage("completion bash|zsh|fish|powershell|cmd");
+    };
+    let Some(script) = extra::completion_script(&shell.to_ascii_lowercase()) else {
+        return ctx.usage("completion bash|zsh|fish|powershell|cmd");
+    };
+    if ctx.opts.json {
+        println!(
+            "{{\"ok\":true,\"command\":\"completion\",\"shell\":{},\"script\":{}}}",
+            out::json_str(&shell.to_ascii_lowercase()),
+            out::json_str(&script)
+        );
+    } else {
+        print!("{script}");
+        if !script.ends_with('\n') {
+            println!();
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn valid_stash_ref(r: &str) -> bool {
+    // stash@{<digits>} only: never an option, never another ref.
+    let Some(inner) = r.strip_prefix("stash@{").and_then(|s| s.strip_suffix('}')) else {
+        return false;
+    };
+    !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit())
+}
+
+fn cmd_stash(ctx: &Ctx, args: &[String]) -> ExitCode {
+    if let Err(code) = ctx.require_repo() {
+        return code;
+    }
+    let action = args.first().map(|s| s.as_str()).unwrap_or("list");
+    let target = args.get(1).map(|s| s.as_str());
+    let git_fail = |ctx: &Ctx, e: String| {
+        ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")))
+    };
+    match action {
+        "list" => {
+            if target.is_some() {
+                return ctx.usage("stash list");
+            }
+            let text = match git::out(&["stash", "list", "--pretty=format:%gd%x09%gs"]) {
+                Ok(v) => v,
+                Err(e) => return git_fail(ctx, e),
+            };
+            let entries: Vec<(&str, &str)> = text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| l.split_once('\t').unwrap_or((l, "")))
+                .collect();
+            if ctx.opts.json {
+                let items: Vec<String> = entries
+                    .iter()
+                    .map(|(r, subject)| {
+                        format!(
+                            "{{\"ref\":{},\"subject\":{}}}",
+                            out::json_str(r),
+                            out::json_str(&out::clean(subject))
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"ok\":true,\"command\":\"stash\",\"action\":\"list\",\"stashes\":[{}]}}",
+                    items.join(",")
+                );
+            } else if entries.is_empty() {
+                println!("{}", ctx.t("stash_empty"));
+            } else {
+                for (r, subject) in entries {
+                    println!("{} {}", out::yellow(ctx.color, r), out::clean(subject));
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "push" => {
+            if target.is_some() {
+                return ctx.usage("stash push [-m msg] [-u]");
+            }
+            if let Some(msg) = &ctx.opts.message {
+                if let Err(code) = ctx.scan_message("(stash message)", msg) {
+                    return code;
+                }
+            }
+            let mut git_args: Vec<&str> = vec!["stash", "push"];
+            if ctx.opts.untracked {
+                git_args.push("--include-untracked");
+            }
+            if let Some(msg) = &ctx.opts.message {
+                git_args.push("-m");
+                git_args.push(msg);
+            }
+            match git::run(&git_args) {
+                Ok(output) if output.status.success() => {
+                    let text = String::from_utf8_lossy(&output.stdout).to_string();
+                    if text.contains("No local changes") {
+                        return ctx.fail_code(1, "nothing_to_stash", ctx.t("stash_nothing"));
+                    }
+                    if ctx.opts.json {
+                        println!(
+                            "{{\"ok\":true,\"command\":\"stash\",\"action\":\"push\",\"output\":{}}}",
+                            out::json_str(&out::clean(text.trim()))
+                        );
+                    } else {
+                        print!("{}", out::clean(&text));
+                        println!("{}", out::green(ctx.color, ctx.t("stash_saved")));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(output) => git_fail(
+                    ctx,
+                    out::clean_error(String::from_utf8_lossy(&output.stderr).trim()),
+                ),
+                Err(e) => git_fail(ctx, e),
+            }
+        }
+        "pop" | "apply" | "show" => {
+            if let Some(r) = target {
+                if !valid_stash_ref(r) {
+                    return ctx.usage("stash pop|apply|show [stash@{n}]");
+                }
+            }
+            let mut git_args: Vec<&str> = vec!["stash", action];
+            if action == "show" {
+                git_args.push("-p");
+            }
+            if let Some(r) = target {
+                git_args.push(r);
+            }
+            match git::run(&git_args) {
+                Ok(output) if output.status.success() => {
+                    let text = String::from_utf8_lossy(&output.stdout).to_string();
+                    if ctx.opts.json {
+                        println!(
+                            "{{\"ok\":true,\"command\":\"stash\",\"action\":{},\"output\":{}}}",
+                            out::json_str(action),
+                            out::json_str(&out::clean(text.trim()))
+                        );
+                    } else {
+                        // show is a diff of your own changes; still
+                        // mask secret shapes like JSON diff does.
+                        print!("{}", out::clean(&text));
+                        if action != "show" {
+                            println!(
+                                "{}",
+                                out::green(
+                                    ctx.color,
+                                    ctx.t(if action == "pop" {
+                                        "stash_popped"
+                                    } else {
+                                        "stash_applied"
+                                    })
+                                )
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(output) => {
+                    let detail = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    git_fail(ctx, out::clean_error(detail.trim()))
+                }
+                Err(e) => git_fail(ctx, e),
+            }
+        }
+        "drop" => {
+            let r = target.unwrap_or("stash@{0}");
+            if !valid_stash_ref(r) {
+                return ctx.usage("stash drop [stash@{n}]");
+            }
+            match ctx.confirm_default(
+                &format!("{} {r} ", ctx.t("stash_drop_confirm")),
+                false,
+            ) {
+                Ok(true) => {}
+                Ok(false) => return ctx.cancelled(false),
+                Err(code) => return code,
+            }
+            match git::out(&["stash", "drop", r]) {
+                Ok(text) => {
+                    if ctx.opts.json {
+                        println!(
+                            "{{\"ok\":true,\"command\":\"stash\",\"action\":\"drop\",\"ref\":{},\"output\":{}}}",
+                            out::json_str(r),
+                            out::json_str(&out::clean(text.trim()))
+                        );
+                    } else {
+                        println!(
+                            "{} {}",
+                            out::green(ctx.color, ctx.t("stash_dropped")),
+                            r
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => git_fail(ctx, e),
+            }
+        }
+        _ => ctx.usage("stash [push|list|pop|apply|drop|show]"),
+    }
+}
+
 fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
     match args.len() {
         0 => {}
@@ -1963,6 +2278,32 @@ fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
                             out::green(ctx.color, ctx.t("setting_saved")),
                             ctx.t("setting_auto_update"),
                             ctx.t(if on { "on" } else { "off" }),
+                            out::clean(&path.to_string_lossy())
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => ctx.fail_code(1, "config_failed", &e),
+            };
+        }
+        2 if args[0] == "color" => {
+            let Some(mode) = config::ColorMode::parse(&args[1]) else {
+                return ctx.usage("color: auto, always or never");
+            };
+            return match config::save_color(mode) {
+                Ok(path) => {
+                    if ctx.opts.json {
+                        println!(
+                            "{{\"ok\":true,\"command\":\"setting\",\"color\":{},\"path\":{}}}",
+                            out::json_str(mode.code()),
+                            out::json_str(&out::clean(&path.to_string_lossy()))
+                        );
+                    } else {
+                        println!(
+                            "{}: {} = {} ({})",
+                            out::green(ctx.color, ctx.t("setting_saved")),
+                            ctx.t("setting_color"),
+                            mode.code(),
                             out::clean(&path.to_string_lossy())
                         );
                     }
@@ -1997,13 +2338,14 @@ fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
                 Err(e) => ctx.fail_code(1, "config_failed", &e),
             };
         }
-        _ => return ctx.usage("setting [lang ja|en|auto-update on|off]"),
+        _ => return ctx.usage("setting [lang ja|en|color auto|always|never|auto-update on|off]"),
     }
     let path = config::config_path();
     if ctx.opts.json {
         println!(
-            "{{\"ok\":true,\"command\":\"setting\",\"lang\":{},\"auto_update\":{},\"path\":{}}}",
+            "{{\"ok\":true,\"command\":\"setting\",\"lang\":{},\"color\":{},\"auto_update\":{},\"path\":{}}}",
             out::json_str(ctx.lang.code()),
+            out::json_str(config::load_color().code()),
             config::load_auto_update(),
             path.as_ref()
                 .map(|p| out::json_str(&out::clean(&p.to_string_lossy())))
@@ -2018,12 +2360,13 @@ fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
                 .map(|p| out::clean(&p.to_string_lossy()))
                 .unwrap_or_else(|| "-".to_string())
         );
+        println!("{}: {}", ctx.t("setting_color"), config::load_color().code());
         println!(
             "{}: {}",
             ctx.t("setting_auto_update"),
             ctx.t(if config::load_auto_update() { "on" } else { "off" })
         );
-        println!("sgit setting lang ja|en / sgit setting auto-update on|off");
+        println!("sgit setting lang ja|en / sgit setting color auto|always|never / sgit setting auto-update on|off");
     }
     ExitCode::SUCCESS
 }
@@ -2036,17 +2379,19 @@ fn scan_report(ctx: &Ctx, mode: &str, findings: Vec<Finding>) -> ExitCode {
     let blocked = !findings.is_empty() && !ctx.opts.allow_secrets;
     if ctx.opts.json {
         println!(
-            "{{\"ok\":{},\"command\":\"scan\",\"mode\":{},\"blocked\":{},\"error_code\":{},\"findings\":{},\"exit_code\":{}, {}}}",
+            "{{\"ok\":{},\"command\":\"scan\",\"mode\":{},\"blocked\":{},\"error_code\":{},\"findings\":{},\"sgitignore_suppressed\":{},\"exit_code\":{}, {}}}",
             !blocked,
             out::json_str(mode),
             blocked,
             if blocked { "\"secret_blocked\"" } else { "null" },
             ctx.findings_json(&findings),
+            scan::suppressed_count(),
             if blocked { 3 } else { 0 },
             ctx.allow_json()
         );
     } else if findings.is_empty() {
         println!("{}", out::green(ctx.color, ctx.t("scan_clean")));
+        ctx.print_suppressed();
     } else {
         eprintln!("{}", out::red(ctx.color, ctx.t("secret_blocked")));
         ctx.print_findings(&findings);
@@ -2119,6 +2464,9 @@ fn hook_script(kind: &str) -> String {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "sgit".to_string());
+    // Git hooks run under sh even on Windows; forward slashes work
+    // there, backslashes would be eaten as escapes.
+    let exe = exe.replace('\\', "/");
     let run = if exe.contains('\n') {
         "sgit".to_string()
     } else {
@@ -2361,6 +2709,18 @@ fn cmd_doctor(ctx: &Ctx) -> ExitCode {
                     );
                 }
             }
+            {
+                let (rules, invalid) = scan::load_sgitignore(&root);
+                if invalid > 0 {
+                    add(
+                        ".sgitignore",
+                        "warn",
+                        format!("{rules} rules, {invalid} invalid lines (ignored, fail closed)"),
+                    );
+                } else if rules > 0 {
+                    add(".sgitignore", "ok", format!("{rules} rules"));
+                }
+            }
         }
         Ok(None) => add("repo", "warn", "not a git repository".to_string()),
         Err(e) => add("repo", "error", e),
@@ -2370,8 +2730,9 @@ fn cmd_doctor(ctx: &Ctx) -> ExitCode {
         "config",
         if config_path.is_some() { "ok" } else { "warn" },
         format!(
-            "lang={}, auto_update={}, path={}",
+            "lang={}, color={}, auto_update={}, path={}",
             ctx.lang.code(),
+            config::load_color().code(),
             config::load_auto_update(),
             config_path
                 .map(|p| out::clean(&p.to_string_lossy()))
@@ -2479,7 +2840,7 @@ fn cmd_update(ctx: &Ctx, args: &[String]) -> ExitCode {
 /// With auto_update on, at most once a day a detached `sgit update`
 /// runs in the background. The foreground command never waits on
 fn maybe_auto_update(command: &str) {
-    if matches!(command, "update" | "help" | "version" | "")
+    if matches!(command, "update" | "help" | "version" | "" | "setup" | "completion" | "completions")
         || std::env::var_os("SGIT_AUTO_UPDATE_CHILD").is_some()
         || !config::load_auto_update()
     {
@@ -2558,7 +2919,7 @@ fn main() -> ExitCode {
     };
     let lang = opts.lang.or(lang_hint).unwrap_or_else(config::load_lang);
     let color = out::color_enabled(opts.json);
-    let ctx = Ctx {
+    let mut ctx = Ctx {
         lang,
         opts,
         color,
@@ -2587,6 +2948,31 @@ fn main() -> ExitCode {
                 return code;
             }
         }
+        // `sgit help <command>` / `sgit <command> --help` topic help.
+        let topic = if command == "help" {
+            positional.first().map(|s| s.as_str())
+        } else if ctx.opts.help && !command.is_empty() {
+            Some(command.as_str())
+        } else {
+            None
+        };
+        if let Some(topic) = topic {
+            return match extra::help_topic(lang, topic) {
+                Some(text) => {
+                    if ctx.opts.json {
+                        println!(
+                            "{{\"ok\":true,\"command\":\"help\",\"topic\":{},\"help\":{}}}",
+                            out::json_str(topic),
+                            out::json_str(&text)
+                        );
+                    } else {
+                        print!("{text}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                None => ctx.usage(&format!("help: unknown command {topic}")),
+            };
+        }
         if ctx.opts.json && command == "help" {
             println!(
                 "{{\"ok\":true,\"command\":\"help\",\"help\":{}}}",
@@ -2600,6 +2986,29 @@ fn main() -> ExitCode {
 
     if let Err(code) = validate(&ctx, &positional) {
         return code;
+    }
+    // First run: interactive setup (language/color/auto-update),
+    // English first. Never for agents/scripts: --json, --yes and
+    // non-terminal shells skip it, as do setup/completion/doctor/
+    // update/setting themselves. SGIT_NO_SETUP=1 opts out.
+    if !matches!(
+        command.as_str(),
+        "setup" | "completion" | "completions" | "doctor" | "update" | "setting"
+            | "settings" | "config"
+    ) && !ctx.opts.json
+        && !ctx.opts.yes
+        && std::env::var_os("SGIT_NO_SETUP").is_none()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && !config::setup_done()
+    {
+        if let Ok((chosen_lang, chosen_color, _, _)) = extra::run_setup_dialog() {
+            if ctx.opts.lang.is_none() {
+                ctx.lang = chosen_lang;
+            }
+            ctx.color = chosen_color != config::ColorMode::Never
+                && std::env::var_os("NO_COLOR").is_none();
+        }
     }
     maybe_auto_update(&command);
 
@@ -2622,6 +3031,9 @@ fn main() -> ExitCode {
         "hook" | "hooks" => cmd_hook(&ctx, &positional),
         "doctor" => cmd_doctor(&ctx),
         "update" => cmd_update(&ctx, &positional),
+        "setup" => cmd_setup(&ctx),
+        "completion" | "completions" => cmd_completion(&ctx, &positional),
+        "stash" => cmd_stash(&ctx, &positional),
         other => {
             if ctx.opts.json {
                 ctx.fail_code(

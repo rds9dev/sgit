@@ -3,7 +3,32 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const REPO: &str = "rds9dev/sgit";
-const ASSET: &str = "sgit-x86_64-unknown-linux-musl.tar.gz";
+/// Release asset for an OS/architecture pair, matching the
+/// release workflow matrix. None = no prebuilt binary.
+pub fn asset_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some("sgit-x86_64-unknown-linux-musl.tar.gz"),
+        ("linux", "aarch64") => Some("sgit-aarch64-unknown-linux-musl.tar.gz"),
+        ("macos", "x86_64") => Some("sgit-x86_64-apple-darwin.tar.gz"),
+        ("macos", "aarch64") => Some("sgit-aarch64-apple-darwin.tar.gz"),
+        ("windows", "x86_64") => Some("sgit-x86_64-pc-windows-msvc.tar.gz"),
+        _ => None,
+    }
+}
+
+fn asset() -> Result<&'static str, String> {
+    asset_for(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
+        format!(
+            "no prebuilt release for {} {} (supported: linux x86_64/aarch64, macos x86_64/aarch64, windows x86_64)",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })
+}
+
+fn binary_name() -> &'static str {
+    if cfg!(windows) { "sgit.exe" } else { "sgit" }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version(pub u64, pub u64, pub u64, pub String);
@@ -84,7 +109,7 @@ pub fn latest_tag() -> Result<String, String> {
         .args([
             "-fsSL",
             "-o",
-            "/dev/null",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
             "-w",
             "%{url_effective}",
             "--proto",
@@ -217,7 +242,7 @@ fn temp_dir() -> Result<PathBuf, String> {
 fn check_members(listing: &str, verbose: &str) -> Result<(), String> {
     for member in listing.lines() {
         match member {
-            "sgit" | "./sgit" | "README.md" | "./README.md" | "README_JP.md"
+            "sgit" | "./sgit" | "sgit.exe" | "./sgit.exe" | "README.md" | "./README.md" | "README_JP.md"
             | "./README_JP.md" | "LICENSE" | "./LICENSE" | "." | "./" => {}
             other => return Err(format!("unexpected file in archive: {other}")),
         }
@@ -263,7 +288,7 @@ fn extract_binary(archive: &Path, dir: &Path) -> Result<PathBuf, String> {
     if !out.status.success() {
         return Err("could not extract archive".to_string());
     }
-    let binary = extract.join("sgit");
+    let binary = extract.join(binary_name());
     let meta = std::fs::symlink_metadata(&binary).map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err("archive has no sgit binary".to_string());
@@ -302,6 +327,29 @@ fn replace_exe(new_binary: &Path, exe: &Path) -> Result<(), String> {
         }
     }
     let staging = staging.ok_or_else(|| "cannot create staging file".to_string())?;
+    // Windows cannot rename over a running executable: move the
+    // current one aside first, then move the new one in.
+    #[cfg(windows)]
+    {
+        let old = dir.join(format!(".sgit.old.{}", std::process::id()));
+        let _ = std::fs::remove_file(&old);
+        if let Err(e) = std::fs::rename(exe, &old) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(format!("cannot replace {}: {e}", exe.display()));
+        }
+        return match std::fs::rename(&staging, exe) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&old);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::rename(&old, exe);
+                let _ = std::fs::remove_file(&staging);
+                Err(format!("cannot replace {}: {e}", exe.display()))
+            }
+        };
+    }
+    #[cfg(not(windows))]
     std::fs::rename(&staging, exe).map_err(|e| {
         let _ = std::fs::remove_file(&staging);
         format!("cannot replace {}: {e}", exe.display())
@@ -314,13 +362,7 @@ pub enum Outcome {
 }
 
 pub fn run(requested: Option<&str>) -> Result<Outcome, String> {
-    if std::env::consts::OS != "linux" || std::env::consts::ARCH != "x86_64" {
-        return Err(format!(
-            "releases are Linux x86_64 only (this machine: {} {})",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ));
-    }
+    let asset = asset()?;
     let tag = match requested {
         Some(v) => {
             let tag = if v.starts_with('v') {
@@ -341,15 +383,15 @@ pub fn run(requested: Option<&str>) -> Result<Outcome, String> {
     }
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let sums = curl(&format!("{base}/SHA256SUMS"), 60)?;
-    let expected = expected_hash(&String::from_utf8_lossy(&sums), ASSET)
+    let expected = expected_hash(&String::from_utf8_lossy(&sums), asset)
         .ok_or_else(|| "SHA256SUMS has no entry for the asset".to_string())?;
-    let archive_bytes = curl(&format!("{base}/{ASSET}"), 180)?;
+    let archive_bytes = curl(&format!("{base}/{asset}"), 180)?;
     if sha256_hex(&archive_bytes) != expected {
         return Err("checksum mismatch; not installing".to_string());
     }
     let dir = temp_dir()?;
     let result = (|| {
-        let archive = dir.join(ASSET);
+        let archive = dir.join(asset);
         std::fs::write(&archive, &archive_bytes).map_err(|e| e.to_string())?;
         let binary = extract_binary(&archive, &dir)?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -385,10 +427,22 @@ mod tests {
         assert_eq!(parse_tag_url("https://github.com/rds9dev/sgit/releases"), None);
         let hash = "a".repeat(64);
         assert_eq!(
-            expected_hash(&format!("{hash}  {ASSET}\n"), ASSET),
+            expected_hash(&format!("{hash}  sgit-x86_64-unknown-linux-musl.tar.gz\n"), "sgit-x86_64-unknown-linux-musl.tar.gz"),
             Some(hash)
         );
-        assert_eq!(expected_hash("nope  other\n", ASSET), None);
+        assert_eq!(expected_hash("nope  other\n", "sgit-x86_64-unknown-linux-musl.tar.gz"), None);
+    }
+
+    #[test]
+    fn assets_per_platform() {
+        assert_eq!(asset_for("linux", "x86_64"), Some("sgit-x86_64-unknown-linux-musl.tar.gz"));
+        assert_eq!(asset_for("linux", "aarch64"), Some("sgit-aarch64-unknown-linux-musl.tar.gz"));
+        assert_eq!(asset_for("macos", "aarch64"), Some("sgit-aarch64-apple-darwin.tar.gz"));
+        assert_eq!(asset_for("macos", "x86_64"), Some("sgit-x86_64-apple-darwin.tar.gz"));
+        assert_eq!(asset_for("windows", "x86_64"), Some("sgit-x86_64-pc-windows-msvc.tar.gz"));
+        assert_eq!(asset_for("windows", "aarch64"), None);
+        assert_eq!(asset_for("freebsd", "x86_64"), None);
+        assert!(check_members("sgit.exe\nREADME.md\n", "-rwxr-xr-x sgit.exe\n").is_ok());
     }
 
     #[test]
