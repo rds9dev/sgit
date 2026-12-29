@@ -31,10 +31,6 @@ pub fn scrub_env(cmd: &mut Command) {
         "GIT_CONFIG_COUNT",
         // GIT_CONFIG_PARAMETERS is how -c options are passed to
         // child git processes; scrub it like GIT_CONFIG_COUNT.
-        // GIT_CONFIG_GLOBAL / SYSTEM are deliberately kept: they
-        // are user-chosen config locations (identity lives
-        // there), and an attacker who controls the environment
-        // could equally point HOME at a hostile .gitconfig.
         "GIT_CONFIG_PARAMETERS",
         "GIT_EXTERNAL_DIFF",
         "GIT_PAGER",
@@ -317,8 +313,6 @@ pub const HEAD_CHANGED: &str = "sgit:head-changed-during-scan";
 
 /// What a push would send, verified against the actual push
 /// destination. `head` is the exact SHA that was scanned; the push
-/// uses it as the refspec source so commits created after the scan
-/// are never sent unscanned.
 #[derive(Debug, Clone)]
 pub struct PushPlan {
     pub branch: String,
@@ -329,8 +323,6 @@ pub struct PushPlan {
     pub verified: bool,
     /// True when the whole history is scanned because the
     /// destination branch is absent or does not match local
-    /// remote-tracking (origin URL changed, pushurl/insteadOf
-    /// pointing elsewhere, someone else pushed, ...).
     pub full_history: bool,
 }
 
@@ -360,16 +352,6 @@ fn rev_list(args: &[&str]) -> Result<Vec<String>, String> {
 
 /// Build the push plan. With an origin, every actual push
 /// destination (all pushurls / pushInsteadOf included, via
-/// `remote get-url --push --all`) is queried with ls-remote:
-/// `git push origin` sends to all of them, so verifying only the
-/// first would let an unverified second destination receive the
-/// whole history unscanned. Local remote-tracking alone never
-/// decides what is already pushed. The incremental range is used
-/// only when every destination branch matches local tracking;
-/// if any destination branch is absent or differs, the whole
-/// history is treated as unpushed. ls-remote failure on any
-/// destination is an error: an unverifiable destination is never
-/// pushed to. All enumeration is pinned to the scanned head SHA.
 pub fn push_plan() -> Result<PushPlan, String> {
     let branch = branch()?;
     if branch.is_empty() || !valid_branch_name(&branch)? {
@@ -546,8 +528,6 @@ fn scan_commits(commits: &[String], head: &str) -> Result<Vec<Finding>, String> 
 
 /// Scan every commit the verified push plan would send: added
 /// lines, added file names and commit messages, plus the branch
-/// name itself. Returns the findings and the plan whose `head`
-/// must be used as the push refspec source.
 pub fn scan_unpushed() -> Result<(Vec<Finding>, PushPlan), String> {
     let plan = push_plan()?;
     let mut findings = scan_commits(&plan.commits, &plan.head)?;
@@ -594,6 +574,78 @@ pub fn branch_exists(name: &str) -> Result<bool, String> {
         "--quiet",
         &format!("refs/heads/{name}"),
     ])
+}
+
+pub fn config_get(key: &str) -> Result<Option<String>, String> {
+    let output = run(&["config", "--get", key])?;
+    match output.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(out::clean_error(
+            String::from_utf8_lossy(&output.stderr).trim(),
+        )),
+    }
+}
+
+pub fn push_urls() -> Result<Vec<String>, String> {
+    if !has_origin()? {
+        return Ok(Vec::new());
+    }
+    Ok(out(&["remote", "get-url", "--push", "--all", "origin"])?
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
+}
+
+pub fn hooks_dir() -> Result<String, String> {
+    Ok(out(&["rev-parse", "--git-path", "hooks"])?.trim().to_string())
+}
+
+fn valid_rev(rev: &str) -> bool {
+    !rev.is_empty()
+        && !rev.starts_with('-')
+        && !rev.contains(char::is_whitespace)
+        && !rev.contains("..")
+}
+
+/// Scan an explicit commit set: a range (A..B, A...B) or a single
+/// revision (that commit and its ancestors). Revision strings are
+pub fn scan_range(spec: &str) -> Result<Vec<Finding>, String> {
+    let commits = if let Some((a, b)) = spec.split_once("...") {
+        if !valid_rev(a) || !valid_rev(b) {
+            return Err(format!("invalid revision range: {spec}"));
+        }
+        rev_list(&["rev-list", &format!("{a}...{b}"), "--"])?
+    } else if let Some((a, b)) = spec.split_once("..") {
+        if !valid_rev(a) || !valid_rev(b) {
+            return Err(format!("invalid revision range: {spec}"));
+        }
+        rev_list(&["rev-list", &format!("{a}..{b}"), "--"])?
+    } else {
+        if !valid_rev(spec) {
+            return Err(format!("invalid revision: {spec}"));
+        }
+        // Resolve first so a typo is an error, not an empty scan.
+        let sha = out(&["rev-parse", "--verify", "--quiet", &format!("{spec}^{{commit}}")])
+            .map_err(|_| format!("unknown revision: {spec}"))?;
+        rev_list(&["rev-list", sha.trim(), "--"])?
+    };
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let head = commits[0].clone();
+    scan_commits(&commits, &head)
+}
+
+pub fn scan_history() -> Result<Vec<Finding>, String> {
+    let Some(head) = head_sha()? else {
+        return Ok(Vec::new());
+    };
+    let commits = rev_list(&["rev-list", &head, "--"])?;
+    scan_commits(&commits, &head)
 }
 
 #[cfg(test)]

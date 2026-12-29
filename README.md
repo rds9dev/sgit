@@ -1,109 +1,127 @@
 # sgit
 
-gitをもっと分かりやすくするCLI。gituiみたいなTUIが苦手な人向け。
-秘密情報（.env、鍵、トークンっぽい値）を見つけたら、警告で流さず止めます。
+English | [日本語](README_JP.md)
 
-## インストール
+A friendlier git CLI, for people who don't get along with TUIs like gitui.
+When it finds something that looks like a secret (.env files, keys, token-shaped values), it stops instead of warning and carrying on.
 
-Linux（x86_64）用。`~/.local/bin/sgit` に入れて、PATHも通します。
-リリースに `SHA256SUMS` がある場合はチェックサムを照合します（旧リリースにはないので、404のときだけ警告して続行します。取得に失敗した場合は中止します）。
+## Install
+
+Linux (x86_64). Installs to `~/.local/bin/sgit` and sets up your PATH.
+If the release has `SHA256SUMS`, the checksum is verified (older releases don't have one, so a 404 there warns and continues; any other download failure aborts).
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/rds9dev/safe-git-push/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/rds9dev/sgit/main/install.sh | sh
 ```
 
-中身を見てから実行したい場合はこちら:
+Prefer to read it first:
 
 ```bash
-curl -fsSL -o install.sh https://raw.githubusercontent.com/rds9dev/safe-git-push/main/install.sh
+curl -fsSL -o install.sh https://raw.githubusercontent.com/rds9dev/sgit/main/install.sh
 sh install.sh
 ```
 
-バージョンを指定するなら `sh install.sh v0.2.0`。インストール先を変えるなら `SGIT_INSTALL_DIR=/path/to/bin`（絶対パスのみ）。
+Pin a version with `sh install.sh v0.3.0`. Change the destination with `SGIT_INSTALL_DIR=/path/to/bin` (absolute paths only).
 
-## 使い方
+## Usage
 
 ```bash
-sgit go                 # 追加→チェック→コミット→push を対話で一括
-sgit status             # 今の状態
-sgit add                # 変更を全部追加
-sgit unstage            # ステージから全部外す（ファイル指定も可）
-sgit commit -m "fix"    # コミット
+sgit go                 # add -> check -> commit -> push, interactively
+sgit status             # current state
+sgit add                # stage everything
+sgit unstage            # unstage everything (files optional)
+sgit commit -m "fix"    # commit
 sgit push
 sgit pull
-sgit log                # 履歴（コミットID付き）
-sgit diff               # 差分
-sgit branch             # ブランチ一覧
-sgit branch feature     # 切り替え（なければ作って切り替え）
-sgit branch switch feature   # 既存ブランチへ切り替え
-sgit branch create feature   # 新規作成して切り替え
-sgit branch delete feature   # 削除
-sgit init               # GitHubにリポジトリ作成（非公開がデフォルト）
-sgit init --public      # 公開で作る（確認あり）
-sgit init --push        # 作ってpushまで（push前に秘密情報チェック）
-sgit pr                 # Pull Request一覧
-sgit pr create          # Pull Request作成
-sgit issue              # Issue一覧
-sgit setting lang en    # 表示言語を英語に
+sgit log                # history with commit ids
+sgit diff               # diff
+sgit branch             # list branches
+sgit branch feature     # switch (creating it if needed)
+sgit branch switch feature   # switch to an existing branch
+sgit branch create feature   # create and switch
+sgit branch delete feature   # delete
+sgit scan               # secret-check staged changes only
+sgit scan --worktree    # check working-tree changes
+sgit scan --history     # check the whole history
+sgit scan HEAD~3..HEAD  # check a commit range
+sgit hook install       # also check plain `git commit` / `git push`
+sgit hook uninstall
+sgit doctor             # diagnose environment and settings
+sgit update             # update to the latest release (SHA256 verified)
+sgit update --check     # only check whether a new version exists
+sgit init               # create a GitHub repo (private by default)
+sgit init --public      # create it public (asks first)
+sgit init --push        # create and push (secret check before pushing)
+sgit pr                 # list pull requests
+sgit pr create          # create a pull request
+sgit issue              # list issues
+sgit setting lang ja    # display language: Japanese
+sgit setting auto-update on  # auto update (checked in the background, once a day)
 ```
 
-スクリプトやAIエージェントからは確認なし＋JSONで:
+From scripts and AI agents, use `--yes` plus JSON:
 
 ```bash
 sgit go --yes -m "fix bug" --json
 sgit status --json
+sgit scan --staged --json
 ```
 
-`--yes` がない場合、確認が必要な操作（`go`、`init`）は非対話環境ではエラーになります。`--json` だけでは確認は省略されません（確認プロンプトでJSONを壊すこともありません）。
-`init` は作成前に、リポジトリ名（owner/name）・公開範囲・ghアカウント・対象フォルダを表示して確認します。`--public` の確認は既定がNoです。
-エラーJSONには安定した `error_code` と `command` が付きます。`blocked` は真偽値で、秘密情報で止まったときだけ `true` です。
+Without `--yes`, operations that need confirmation (`go`, `init`) fail in non-interactive shells. `--json` alone never skips confirmation (and prompts never corrupt the JSON).
+`init` shows the repository name (owner/name), visibility, gh account and target folder before creating anything. The `--public` confirmation defaults to No.
+Error JSON carries a stable `error_code` and `command`. `blocked` is a boolean, true only when a secret stopped the operation.
 
-終了コード: 0=成功、1=失敗（キャンセル・git失敗・コンフリクト含む）、2=使い方ミス／確認が必要、3=秘密情報でブロック（大きすぎてチェックできない場合含む）、4=リポジトリ外／gh未ログイン／リモートなし。
+Exit codes: 0 = success, 1 = failure (cancelled, git failure, conflicts), 2 = usage error / confirmation required, 3 = blocked by the secret check (including too large to scan), 4 = not a repository / gh not logged in / no remote.
 
-## 秘密情報チェックの範囲
+`sgit hook install` adds `pre-commit` (checks staged changes) and `pre-push` (checks exactly the range being pushed). Hooks installed by anything else are never overwritten. `--no-verify` bypasses them, so treat this as accident prevention, not a final line of defence.
 
-- `commit` / `go`: ステージ済みの追加行・ファイル名、コミットメッセージ
-- `push` / `go` / `init --push`: push待ちの**全コミット**を1つずつ（追加行・追加ファイル名・コミットメッセージ・作者情報）とブランチ名。ファイル名やフォルダ名自体に入った秘密も止まります。途中で消した秘密も、履歴に残っていれば止まります。タグはpushしません（`push.followTags` 設定があっても送りません）
-- `pr create` / `issue create`: タイトルと本文
-- `init`: リポジトリ名と説明文
-- push先は `ls-remote` で実在とSHAを確認します。push先が複数ある場合は全部確認し、どれか1つでもブランチがない／ローカルの追跡情報と食い違う場合は全履歴をチェックします（originのURL変更直後やpushurlの付け替えでも、未チェックの履歴は出ません）。push先を確認できないときはpushしません。pushはチェック済みのコミットSHAをそのまま送ります
-- バイナリ扱いのファイルや `-diff` 属性が付いたファイルも中身を見ます。差分が大きすぎて全部見られない場合は、安全側に倒して止まります
-- 秘密ファイルを消すコミットは止めません
-- マージコンフリクトが未解決の間は `go` / `commit` / `push` を止めて案内します
-- 出力（エラー・成功・JSON）では、見つけた秘密っぽい値をマスクします。`sgit diff` の人間向け表示だけは自分の作業ツリーとしてそのまま出します（JSONではマスクします）
+## What the secret check covers
 
-チェックを上書きしたいときだけ `--allow-secrets` を付けてください。その場合も警告が出て、JSONに `allow_secrets` と `secret_findings_bypassed`（上書きした件数）が残ります。
+- `commit` / `go` / `scan`: added lines and file names in staged changes, plus the commit message
+- `push` / `go` / `init --push`: every unpushed commit, one by one (added lines, added file names, commit message, author identity), plus the branch name. A secret inside a file or folder name itself is blocked too. A secret deleted later still blocks if it remains in history. Tags are never pushed (even with `push.followTags` set)
+- `pr create` / `issue create`: title and body
+- `init`: repository name and description
+- Push destinations are verified with `ls-remote`. With multiple push URLs, all of them are checked; if any destination branch is missing or disagrees with local remote-tracking, the whole history is scanned (so changing the origin URL or swapping pushurls never lets unscanned history out). If a destination cannot be verified, nothing is pushed. The push sends exactly the scanned commit SHA
+- Binary files and files with a `-diff` attribute are inspected too. If a diff is too large to check completely, sgit stops on the safe side
+- Committing the removal of a secret file is allowed
+- `go` / `commit` / `push` stop with guidance while merge conflicts are unresolved
+- Secret-shaped values are masked in output (errors, success messages, JSON). Only the human-readable `sgit diff` shows your own working tree as-is (JSON diffs are masked)
 
-## 検出の限界
+Pass `--allow-secrets` only to override the check deliberately. Even then a warning is printed and the JSON records `allow_secrets` and `secret_findings_bypassed` (how many findings were overridden).
 
-パターンマッチ方式なので、万能ではありません。
+## Detection limits
 
-- 未知形式の秘密、分割された秘密（`"ghp_" + "xxxx"` のような連結）、符号化された秘密（base64・hex・逆順・暗号化）は検出できません
-- `go --dry-run` の作業ファイルチェックは1ファイル5MBまでです。超えたら止まります。差分チェックは1件10MB・合計32MBまでで、超えたら止まります
-- UTF-16/32のファイルは、BOMがある場合と、NULの分布からUTF-16と判定できる場合にデコードしてチェックします。BOMがあってデコードできない場合は止まります。判定できないバイナリの中身までは保証しません
-- すでにpush済みの履歴はチェック対象外です。pushしてしまった秘密は、消すだけでなく失効・ローテーションしてください
-- 誤検出もあります。本当に安全なものだけ `--allow-secrets` で上書きしてください
+This is pattern matching, not magic.
 
-## 認証
+- Unknown secret formats, split secrets (concatenation like `"ghp_" + "xxxx"`), and encoded secrets (base64, hex, reversed, encrypted) are not detected
+- Working-file checks in `go --dry-run` and `scan --worktree` cover up to 5MB per file; larger files stop the operation. Diff checks cover 10MB per diff and 32MB in total; beyond that, sgit stops
+- UTF-16/32 files are decoded and checked when they have a BOM, or when the NUL distribution identifies them as UTF-16. A BOM that fails to decode blocks. Unidentifiable binary content is not guaranteed
+- Already-pushed history is outside the normal push check (`scan --history` can look at it). A secret that was already pushed must be revoked/rotated, not just deleted
+- False positives happen. Override with `--allow-secrets` only for things that are really safe
 
-トークンは持ちません。GitHub連携は `gh auth login` 済みの gh コマンドに任せます。
+## Authentication
 
-## 設定
+sgit holds no tokens. GitHub integration is delegated to the `gh` command after `gh auth login`.
 
-`~/.config/sgit/config.toml`（`XDG_CONFIG_HOME` が絶対パスならそちら）:
+## Configuration
+
+`~/.config/sgit/config.toml` (or under `XDG_CONFIG_HOME` if it is an absolute path):
 
 ```toml
-lang = "ja"
+lang = "en"
+auto_update = false
 ```
 
-## ビルド
+With `auto_update = true`, sgit checks for a new release in the background at most once a day and updates itself (checksum verified). Off by default.
+
+## Build
 
 ```bash
 cargo build --release
 ```
 
-リリース版は x86_64-unknown-linux-musl の静的バイナリです。依存クレートはありません。
+Releases are static x86_64-unknown-linux-musl binaries. No crate dependencies.
 
-## ライセンス
+## License
 
 MIT

@@ -18,21 +18,50 @@ pub fn config_path() -> Option<PathBuf> {
     absolute_env("HOME").map(|home| home.join(".config").join("sgit").join("config.toml"))
 }
 
-pub fn parse_lang(content: &str) -> Option<Lang> {
+fn parse_value<'a>(content: &'a str, key: &str) -> Option<&'a str> {
     for line in content.lines() {
         let line = line.trim();
         if line.starts_with('#') {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("lang") {
-            let rest = rest.trim_start();
-            if let Some(value) = rest.strip_prefix('=') {
-                let value = value.trim().trim_matches('"').trim_matches('\'');
-                return Lang::parse(value);
+        if let Some(rest) = line.strip_prefix(key) {
+            // The key must end here, not continue into a longer name.
+            if rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            if let Some(value) = rest.trim_start().strip_prefix('=') {
+                return Some(value.trim().trim_matches('"').trim_matches('\''));
             }
         }
     }
     None
+}
+
+pub fn parse_lang(content: &str) -> Option<Lang> {
+    parse_value(content, "lang").and_then(Lang::parse)
+}
+
+pub fn parse_auto_update(content: &str) -> Option<bool> {
+    match parse_value(content, "auto_update")?.to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Some(true),
+        "false" | "off" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn load_auto_update() -> bool {
+    if let Some(path) = config_path() {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if let Some(v) = parse_auto_update(&content) {
+                return v;
+            }
+        }
+    }
+    false
+}
+
+pub fn state_path(name: &str) -> Option<PathBuf> {
+    config_path()?.parent().map(|d| d.join(name))
 }
 
 pub fn load_lang() -> Lang {
@@ -55,19 +84,21 @@ pub fn load_lang() -> Lang {
     }
 }
 
-/// Replace the lang line, keeping every other line as it was.
-pub fn merge_lang(content: &str, lang: Lang) -> String {
-    let new_line = format!("lang = \"{}\"", lang.code());
+pub fn merge_key(content: &str, key: &str, value: &str) -> String {
+    let new_line = format!("{key} = {value}");
     let mut out: Vec<String> = Vec::new();
     let mut replaced = false;
     for line in content.lines() {
         let trimmed = line.trim_start();
-        let is_lang = !trimmed.starts_with('#')
+        let is_key = !trimmed.starts_with('#')
             && trimmed
-                .strip_prefix("lang")
-                .map(|rest| rest.trim_start().starts_with('='))
+                .strip_prefix(key)
+                .map(|rest| {
+                    !rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && rest.trim_start().starts_with('=')
+                })
                 .unwrap_or(false);
-        if is_lang && !replaced {
+        if is_key && !replaced {
             out.push(new_line.clone());
             replaced = true;
         } else {
@@ -100,6 +131,14 @@ fn read_existing_config(path: &std::path::Path) -> Result<String, String> {
 }
 
 pub fn save_lang(lang: Lang) -> Result<PathBuf, String> {
+    save_key("lang", &format!("\"{}\"", lang.code()))
+}
+
+pub fn save_auto_update(on: bool) -> Result<PathBuf, String> {
+    save_key("auto_update", if on { "true" } else { "false" })
+}
+
+fn save_key(key: &str, value: &str) -> Result<PathBuf, String> {
     let path = config_path()
         .ok_or_else(|| "HOME / XDG_CONFIG_HOME is not an absolute path".to_string())?;
     let dir = path
@@ -123,7 +162,7 @@ pub fn save_lang(lang: Lang) -> Result<PathBuf, String> {
         Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
     }
     let existing = read_existing_config(&path)?;
-    let body = merge_lang(&existing, lang);
+    let body = merge_key(&existing, key, value);
 
     // Unpredictable temp name, created with O_EXCL: a pre-planted
     // symlink at a guessed name is never followed.
@@ -201,11 +240,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_auto_update() {
+        assert_eq!(parse_auto_update("auto_update = true\n"), Some(true));
+        assert_eq!(parse_auto_update("auto_update = off\n"), Some(false));
+        assert_eq!(parse_auto_update("auto_update_extra = true\n"), None);
+        assert_eq!(parse_auto_update(""), None);
+        assert_eq!(
+            merge_key("lang = \"ja\"\n", "auto_update", "true"),
+            "lang = \"ja\"\nauto_update = true\n"
+        );
+    }
+
+    #[test]
     fn merge_keeps_other_lines() {
-        let merged = merge_lang("# mine\nlang = \"ja\"\nother = 1\n", Lang::En);
+        let merged = merge_key("# mine\nlang = \"ja\"\nother = 1\n", "lang", "\"en\"");
         assert_eq!(merged, "# mine\nlang = \"en\"\nother = 1\n");
-        let merged = merge_lang("other = 1\n", Lang::Ja);
+        let merged = merge_key("other = 1\n", "lang", "\"ja\"");
         assert_eq!(merged, "other = 1\nlang = \"ja\"\n");
-        assert_eq!(merge_lang("", Lang::En), "# sgit config\nlang = \"en\"\n");
+        assert_eq!(merge_key("", "lang", "\"en\""), "# sgit config\nlang = \"en\"\n");
     }
 }

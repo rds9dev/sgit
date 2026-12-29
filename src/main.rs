@@ -3,6 +3,7 @@ mod git;
 mod out;
 mod scan;
 mod text;
+mod update;
 
 use scan::Finding;
 use std::cell::Cell;
@@ -19,6 +20,9 @@ struct Opts {
     private: bool,
     dry_run: bool,
     staged: bool,
+    worktree: bool,
+    history: bool,
+    check: bool,
     delete: bool,
     push: bool,
     help: bool,
@@ -222,9 +226,6 @@ impl Ctx {
     }
     /// Only --yes skips confirmation. --json never prompts (the
     /// JSON on stdout must stay parseable), and neither stdin nor
-    /// stdout being a non-terminal can confirm. The prompt goes to
-    /// stderr. Needing confirmation without a terminal is an
-    /// error, never an implicit yes.
     fn confirm(&self, prompt: &str) -> Result<bool, ExitCode> {
         self.confirm_default(prompt, true)
     }
@@ -328,6 +329,9 @@ fn parse_args(args: &[String]) -> Result<(String, Vec<String>, Opts), String> {
             "--private" => opts.private = true,
             "--dry-run" => opts.dry_run = true,
             "--staged" | "--cached" => opts.staged = true,
+            "--worktree" => opts.worktree = true,
+            "--history" => opts.history = true,
+            "--check" => opts.check = true,
             "--push" => opts.push = true,
             "-d" | "--delete" => opts.delete = true,
             "--help" | "-h" => opts.help = true,
@@ -387,6 +391,10 @@ fn validate(ctx: &Ctx, positional: &[String]) -> Result<(), ExitCode> {
         ),
         "pr" | "issue" => (1, &["allow-secrets", "title", "body", "message"]),
         "setting" | "settings" | "config" => (2, &[]),
+        "scan" => (1, &["allow-secrets", "staged", "worktree", "history"]),
+        "hook" | "hooks" => (1, &[]),
+        "doctor" => (0, &[]),
+        "update" => (1, &["check"]),
         "help" | "version" | "" => (0, &[]),
         _ => return Ok(()),
     };
@@ -396,6 +404,9 @@ fn validate(ctx: &Ctx, positional: &[String]) -> Result<(), ExitCode> {
         ("private", o.private),
         ("dry-run", o.dry_run),
         ("staged", o.staged),
+        ("worktree", o.worktree),
+        ("history", o.history),
+        ("check", o.check),
         ("delete", o.delete),
         ("push", o.push),
         ("message", o.message.is_some()),
@@ -449,7 +460,11 @@ sgit - gitをもっと分かりやすく。秘密情報の誤pushも止めます
   sgit init [name]        GitHubにリポジトリ作成（非公開がデフォルト、--publicで公開、--pushでpushも。作成前に確認あり）
   sgit pr [list|create]   Pull Request
   sgit issue [list|create] Issue
-  sgit setting [lang ja|en] 設定
+  sgit scan [--staged|--worktree|--history|<範囲>] 秘密情報チェックだけ実行（既定はステージ済み）
+  sgit hook install|uninstall|status  git直接利用にもチェックを入れる
+  sgit doctor             環境・設定の診断
+  sgit update [--check]   最新版へアップデート
+  sgit setting [lang ja|en|auto-update on|off] 設定
 
 共通オプション:
   --yes            確認なしで実行（AI・スクリプト向け。これがないと確認が必要な操作は非対話環境でエラー）
@@ -478,7 +493,11 @@ Usage:
   sgit init [name]        create a GitHub repo (private by default, --public to publish, --push to also push; confirms first)
   sgit pr [list|create]   pull requests
   sgit issue [list|create] issues
-  sgit setting [lang ja|en] settings
+  sgit scan [--staged|--worktree|--history|<range>] run only the secret check (staged by default)
+  sgit hook install|uninstall|status  check plain git commit/push too
+  sgit doctor             diagnose environment and settings
+  sgit update [--check]   update to the latest release
+  sgit setting [lang ja|en|auto-update on|off] settings
 
 Common options:
   --yes            run without confirmation (for AI agents and scripts; without it, operations that need confirmation fail in non-interactive shells)
@@ -811,8 +830,6 @@ fn do_push(ctx: &Ctx, plan: &git::PushPlan) -> Result<PushOutcome, ExitCode> {
     })?;
     // --no-follow-tags / --no-mirror / --no-tags: config such as
     // push.followTags=true or remote.origin.mirror must never
-    // send refs (tags) that were not scanned. Only the scanned
-    // branch refspec goes out.
     let result = if upstream.as_deref() == Some(expected_upstream.as_str()) {
         git::out(&[
             "push",
@@ -1926,6 +1943,34 @@ fn cmd_pr_issue(ctx: &Ctx, kind: &str, args: &[String]) -> ExitCode {
 fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
     match args.len() {
         0 => {}
+        2 if args[0] == "auto-update" || args[0] == "auto_update" => {
+            let on = match args[1].as_str() {
+                "on" | "true" | "yes" | "1" => true,
+                "off" | "false" | "no" | "0" => false,
+                _ => return ctx.usage("auto-update: on or off"),
+            };
+            return match config::save_auto_update(on) {
+                Ok(path) => {
+                    if ctx.opts.json {
+                        println!(
+                            "{{\"ok\":true,\"command\":\"setting\",\"auto_update\":{},\"path\":{}}}",
+                            on,
+                            out::json_str(&out::clean(&path.to_string_lossy()))
+                        );
+                    } else {
+                        println!(
+                            "{}: {} = {} ({})",
+                            out::green(ctx.color, ctx.t("setting_saved")),
+                            ctx.t("setting_auto_update"),
+                            ctx.t(if on { "on" } else { "off" }),
+                            out::clean(&path.to_string_lossy())
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => ctx.fail_code(1, "config_failed", &e),
+            };
+        }
         2 if args[0] == "lang" => {
             let Some(lang) = Lang::parse(&args[1]) else {
                 return ctx.usage("lang: ja or en");
@@ -1952,13 +1997,14 @@ fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
                 Err(e) => ctx.fail_code(1, "config_failed", &e),
             };
         }
-        _ => return ctx.usage("setting [lang ja|en]"),
+        _ => return ctx.usage("setting [lang ja|en|auto-update on|off]"),
     }
     let path = config::config_path();
     if ctx.opts.json {
         println!(
-            "{{\"ok\":true,\"command\":\"setting\",\"lang\":{},\"path\":{}}}",
+            "{{\"ok\":true,\"command\":\"setting\",\"lang\":{},\"auto_update\":{},\"path\":{}}}",
             out::json_str(ctx.lang.code()),
+            config::load_auto_update(),
             path.as_ref()
                 .map(|p| out::json_str(&out::clean(&p.to_string_lossy())))
                 .unwrap_or_else(|| "null".to_string())
@@ -1972,10 +2018,504 @@ fn cmd_setting(ctx: &Ctx, args: &[String]) -> ExitCode {
                 .map(|p| out::clean(&p.to_string_lossy()))
                 .unwrap_or_else(|| "-".to_string())
         );
-        println!("sgit setting lang ja|en");
+        println!(
+            "{}: {}",
+            ctx.t("setting_auto_update"),
+            ctx.t(if config::load_auto_update() { "on" } else { "off" })
+        );
+        println!("sgit setting lang ja|en / sgit setting auto-update on|off");
     }
     ExitCode::SUCCESS
 }
+
+fn scan_report(ctx: &Ctx, mode: &str, findings: Vec<Finding>) -> ExitCode {
+    let findings = scan::dedupe(findings);
+    if !findings.is_empty() && ctx.opts.allow_secrets {
+        ctx.warn_allow(&findings);
+    }
+    let blocked = !findings.is_empty() && !ctx.opts.allow_secrets;
+    if ctx.opts.json {
+        println!(
+            "{{\"ok\":{},\"command\":\"scan\",\"mode\":{},\"blocked\":{},\"error_code\":{},\"findings\":{},\"exit_code\":{}, {}}}",
+            !blocked,
+            out::json_str(mode),
+            blocked,
+            if blocked { "\"secret_blocked\"" } else { "null" },
+            ctx.findings_json(&findings),
+            if blocked { 3 } else { 0 },
+            ctx.allow_json()
+        );
+    } else if findings.is_empty() {
+        println!("{}", out::green(ctx.color, ctx.t("scan_clean")));
+    } else {
+        eprintln!("{}", out::red(ctx.color, ctx.t("secret_blocked")));
+        ctx.print_findings(&findings);
+        for hint in ctx.blocked_hints(&findings) {
+            eprintln!("{hint}");
+        }
+    }
+    if blocked {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_scan(ctx: &Ctx, args: &[String]) -> ExitCode {
+    let root = match ctx.require_repo() {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let modes = ctx.opts.staged as u8 + ctx.opts.worktree as u8 + ctx.opts.history as u8;
+    if modes > 1 || (modes == 1 && !args.is_empty()) {
+        return ctx.usage("scan [--staged|--worktree|--history|<rev-range>]");
+    }
+    if let Some(spec) = args.first() {
+        return match git::scan_range(spec) {
+            Ok(findings) => scan_report(ctx, "range", findings),
+            Err(e) => ctx.scan_error(&e),
+        };
+    }
+    if ctx.opts.history {
+        return match git::scan_history() {
+            Ok(findings) => scan_report(ctx, "history", findings),
+            Err(e) => ctx.scan_error(&e),
+        };
+    }
+    if ctx.opts.worktree {
+        let entries = match git::status_entries() {
+            Ok(v) => v,
+            Err(e) => {
+                return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed")))
+            }
+        };
+        let files: Vec<String> = entries
+            .iter()
+            .filter(|e| e.worktree != 'D' && e.index != 'D')
+            .map(|e| e.path.clone())
+            .collect();
+        let tracked = match git::tracked_files() {
+            Ok(v) => v,
+            Err(e) => return ctx.scan_error(&e),
+        };
+        let mut findings = scan::scan_file_names(&files, "secret_file");
+        findings.extend(scan::scan_file_names(&tracked, "tracked_secret"));
+        findings.extend(scan::scan_working_files(&root, &files));
+        return scan_report(ctx, "worktree", findings);
+    }
+    match staged_findings(ctx) {
+        Ok(findings) => scan_report(ctx, "staged", findings),
+        Err(code) => code,
+    }
+}
+
+const HOOK_MARKER: &str = "# sgit-managed hook";
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn hook_script(kind: &str) -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "sgit".to_string());
+    let run = if exe.contains('\n') {
+        "sgit".to_string()
+    } else {
+        format!(
+            "if command -v sgit >/dev/null 2>&1; then sgit \"$@\"; else {} \"$@\"; fi",
+            shell_quote(&exe)
+        )
+    };
+    if kind == "pre-commit" {
+        format!("#!/bin/sh\n{HOOK_MARKER}\n{run}\n")
+            .replace("\"$@\"", "scan --staged")
+    } else {
+        // git feeds "<local-ref> <local-sha> <remote-ref> <remote-sha>"
+        // lines on stdin. Scan exactly what each ref update sends.
+        format!(
+            "#!/bin/sh\n{HOOK_MARKER}\nstatus=0\nwhile read -r local_ref local_sha remote_ref remote_sha; do\n  case \"$local_sha\" in *[!0]*|'') ;; *) continue ;; esac\n  if [ -z \"$remote_sha\" ] || ! printf '%s' \"$remote_sha\" | grep -q '[^0]'; then\n    range=\"$local_sha\"\n  else\n    range=\"$remote_sha..$local_sha\"\n  fi\n  {run} || status=1\ndone\nexit $status\n"
+        )
+        .replace("\"$@\"", "scan \"$range\"")
+    }
+}
+
+fn hook_state(path: &std::path::Path) -> &'static str {
+    match std::fs::read_to_string(path) {
+        Ok(body) if body.contains(HOOK_MARKER) => "sgit",
+        Ok(_) => "foreign",
+        Err(_) => "none",
+    }
+}
+
+fn cmd_hook(ctx: &Ctx, args: &[String]) -> ExitCode {
+    let root = match ctx.require_repo() {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let action = args.first().map(|s| s.as_str()).unwrap_or("status");
+    if !matches!(action, "install" | "uninstall" | "status") {
+        return ctx.usage("hook install|uninstall|status");
+    }
+    let dir = match git::hooks_dir() {
+        Ok(d) => {
+            let path = std::path::Path::new(&d);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::path::Path::new(&root).join(path)
+            }
+        }
+        Err(e) => return ctx.fail_code(1, "git_failed", &format!("{}: {e}", ctx.t("git_failed"))),
+    };
+    if action == "install" && dir.exists() && !dir.is_dir() {
+        return ctx.fail_code(
+            1,
+            "hook_failed",
+            &format!(
+                "hooks path is not a directory: {} (core.hooksPath?)",
+                out::clean(&dir.to_string_lossy())
+            ),
+        );
+    }
+    let kinds = ["pre-commit", "pre-push"];
+    let mut done: Vec<String> = Vec::new();
+    let mut foreign: Vec<String> = Vec::new();
+    let mut states: Vec<String> = Vec::new();
+    for kind in kinds {
+        let path = dir.join(kind);
+        let state = hook_state(&path);
+        states.push(format!("\"{kind}\":\"{state}\""));
+        match action {
+            "install" => {
+                if state == "foreign" {
+                    foreign.push(kind.to_string());
+                    continue;
+                }
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    return ctx.fail_code(1, "hook_failed", &e.to_string());
+                }
+                if std::fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    foreign.push(kind.to_string());
+                    continue;
+                }
+                if let Err(e) = std::fs::write(&path, hook_script(kind)) {
+                    return ctx.fail_code(1, "hook_failed", &e.to_string());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &path,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
+                done.push(kind.to_string());
+            }
+            "uninstall" => {
+                if state == "sgit" {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => done.push(kind.to_string()),
+                        Err(e) => return ctx.fail_code(1, "hook_failed", &e.to_string()),
+                    }
+                } else if state == "foreign" {
+                    foreign.push(kind.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let ok = foreign.is_empty();
+    if ctx.opts.json {
+        println!(
+            "{{\"ok\":{},\"command\":\"hook\",\"action\":{},\"hooks\":{{{}}},\"done\":{},\"foreign\":{},\"dir\":{}}}",
+            ok,
+            out::json_str(action),
+            states.join(","),
+            masked_json_list(&done),
+            masked_json_list(&foreign),
+            out::json_str(&out::clean(&dir.to_string_lossy()))
+        );
+    } else {
+        match action {
+            "install" if !done.is_empty() => {
+                println!("{}: {}", out::green(ctx.color, ctx.t("hook_installed")), done.join(", "));
+                println!("{}", ctx.t("hook_note"));
+            }
+            "uninstall" if !done.is_empty() => {
+                println!("{}: {}", out::green(ctx.color, ctx.t("hook_removed")), done.join(", "));
+            }
+            "uninstall" => println!("{}", ctx.t("hook_none")),
+            _ => {
+                for (kind, state) in kinds.iter().zip(states.iter()) {
+                    let _ = state;
+                    println!("{kind}: {}", hook_state(&dir.join(kind)));
+                }
+            }
+        }
+        for kind in &foreign {
+            eprintln!("{}: {kind}", out::yellow(ctx.color, ctx.t("hook_foreign")));
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+struct Check {
+    name: &'static str,
+    status: &'static str,
+    detail: String,
+}
+
+fn cmd_doctor(ctx: &Ctx) -> ExitCode {
+    let mut checks: Vec<Check> = Vec::new();
+    let mut add = |name, status, detail: String| checks.push(Check { name, status, detail });
+    add("version", "ok", format!("sgit {}", env!("CARGO_PKG_VERSION")));
+    match Command::new("git").arg("--version").output() {
+        Ok(o) if o.status.success() => add(
+            "git",
+            "ok",
+            String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        ),
+        _ => add("git", "error", "git not found".to_string()),
+    }
+    match gh_command(&["--version"]).output() {
+        Ok(o) if o.status.success() => {
+            let authed = gh_command(&["auth", "status"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            add(
+                "gh",
+                if authed { "ok" } else { "warn" },
+                if authed {
+                    "logged in".to_string()
+                } else {
+                    "not logged in (gh auth login)".to_string()
+                },
+            );
+        }
+        _ => add("gh", "warn", "gh not found (init/pr/issue need it)".to_string()),
+    }
+    match git::repo_root() {
+        Ok(Some(root)) => {
+            git::set_root(&root);
+            add("repo", "ok", out::clean(&root));
+            match git::branch() {
+                Ok(b) if b.is_empty() => {
+                    add("branch", "warn", "detached HEAD".to_string())
+                }
+                Ok(b) => add("branch", "ok", out::clean(&b)),
+                Err(e) => add("branch", "error", e),
+            }
+            match git::push_urls() {
+                Ok(urls) if urls.is_empty() => {
+                    add("origin", "warn", "no origin remote".to_string())
+                }
+                Ok(urls) => add(
+                    "origin",
+                    "ok",
+                    urls.iter()
+                        .map(|u| out::clean(u))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                Err(e) => add("origin", "error", e),
+            }
+            if let Ok(Some(v)) = git::config_get("push.followTags") {
+                if v == "true" {
+                    add(
+                        "push.followTags",
+                        "warn",
+                        "true (sgit push still never sends tags)".to_string(),
+                    );
+                }
+            }
+            if let Ok(dir) = git::hooks_dir() {
+                let path = std::path::Path::new(&dir);
+                let dir = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    std::path::Path::new(&root).join(path)
+                };
+                for kind in ["pre-commit", "pre-push"] {
+                    let state = hook_state(&dir.join(kind));
+                    add(
+                        if kind == "pre-commit" { "hook pre-commit" } else { "hook pre-push" },
+                        match state {
+                            "sgit" => "ok",
+                            "foreign" => "warn",
+                            _ => "warn",
+                        },
+                        match state {
+                            "sgit" => "sgit".to_string(),
+                            "foreign" => "not installed by sgit".to_string(),
+                            _ => "not installed (sgit hook install)".to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(None) => add("repo", "warn", "not a git repository".to_string()),
+        Err(e) => add("repo", "error", e),
+    }
+    let config_path = config::config_path();
+    add(
+        "config",
+        if config_path.is_some() { "ok" } else { "warn" },
+        format!(
+            "lang={}, auto_update={}, path={}",
+            ctx.lang.code(),
+            config::load_auto_update(),
+            config_path
+                .map(|p| out::clean(&p.to_string_lossy()))
+                .unwrap_or_else(|| "-".to_string())
+        ),
+    );
+    let problems = checks.iter().filter(|c| c.status != "ok").count();
+    let errors = checks.iter().filter(|c| c.status == "error").count();
+    if ctx.opts.json {
+        let items: Vec<String> = checks
+            .iter()
+            .map(|c| {
+                format!(
+                    "{{\"name\":{},\"status\":{},\"detail\":{}}}",
+                    out::json_str(c.name),
+                    out::json_str(c.status),
+                    out::json_str(&out::clean(&c.detail))
+                )
+            })
+            .collect();
+        println!(
+            "{{\"ok\":{},\"command\":\"doctor\",\"problems\":{},\"checks\":[{}]}}",
+            errors == 0,
+            problems,
+            items.join(",")
+        );
+    } else {
+        for c in &checks {
+            let mark = match c.status {
+                "ok" => out::green(ctx.color, "ok  "),
+                "warn" => out::yellow(ctx.color, "warn"),
+                _ => out::red(ctx.color, "err "),
+            };
+            println!("[{mark}] {}: {}", c.name, out::clean(&c.detail));
+        }
+        println!(
+            "{}",
+            if problems == 0 {
+                out::green(ctx.color, ctx.t("doctor_ok"))
+            } else {
+                out::yellow(ctx.color, ctx.t("doctor_problems"))
+            }
+        );
+    }
+    if errors == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn cmd_update(ctx: &Ctx, args: &[String]) -> ExitCode {
+    if ctx.opts.check {
+        return match update::latest_tag() {
+            Ok(tag) => {
+                let available = update::parse_version(&tag)
+                    .map(|v| v.newer_than(&update::current()))
+                    .unwrap_or(false);
+                if ctx.opts.json {
+                    println!(
+                        "{{\"ok\":true,\"command\":\"update\",\"check\":true,\"current\":{},\"latest\":{},\"update_available\":{}}}",
+                        out::json_str(env!("CARGO_PKG_VERSION")),
+                        out::json_str(&tag),
+                        available
+                    );
+                } else if available {
+                    println!("{}: {tag} (sgit update)", ctx.t("update_available"));
+                } else {
+                    println!("{}: {}", ctx.t("update_current"), env!("CARGO_PKG_VERSION"));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => ctx.fail_code(1, "update_failed", &format!("{}: {e}", ctx.t("update_failed"))),
+        };
+    }
+    match update::run(args.first().map(|s| s.as_str())) {
+        Ok(update::Outcome::UpToDate { latest }) => {
+            if ctx.opts.json {
+                println!(
+                    "{{\"ok\":true,\"command\":\"update\",\"updated\":false,\"current\":{},\"latest\":{}}}",
+                    out::json_str(env!("CARGO_PKG_VERSION")),
+                    out::json_str(&latest)
+                );
+            } else {
+                println!("{}: {}", ctx.t("update_current"), env!("CARGO_PKG_VERSION"));
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(update::Outcome::Updated { from, to }) => {
+            if ctx.opts.json {
+                println!(
+                    "{{\"ok\":true,\"command\":\"update\",\"updated\":true,\"from\":{},\"to\":{}}}",
+                    out::json_str(&from),
+                    out::json_str(&to)
+                );
+            } else {
+                println!("{}: {from} -> {to}", out::green(ctx.color, ctx.t("update_done")));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => ctx.fail_code(1, "update_failed", &format!("{}: {e}", ctx.t("update_failed"))),
+    }
+}
+
+/// With auto_update on, at most once a day a detached `sgit update`
+/// runs in the background. The foreground command never waits on
+fn maybe_auto_update(command: &str) {
+    if matches!(command, "update" | "help" | "version" | "")
+        || std::env::var_os("SGIT_AUTO_UPDATE_CHILD").is_some()
+        || !config::load_auto_update()
+    {
+        return;
+    }
+    let Some(state) = config::state_path("last-update-check") else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last: u64 = std::fs::read_to_string(&state)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if now.saturating_sub(last) < 24 * 60 * 60 {
+        return;
+    }
+    if let Some(dir) = state.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::write(&state, now.to_string()).is_err() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe)
+            .arg("update")
+            .env("SGIT_AUTO_UPDATE_CHILD", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
 
 fn main() -> ExitCode {
     // args_os: a non-UTF-8 argument is a usage error (exit 2),
@@ -2061,6 +2601,7 @@ fn main() -> ExitCode {
     if let Err(code) = validate(&ctx, &positional) {
         return code;
     }
+    maybe_auto_update(&command);
 
     match command.as_str() {
         "status" => cmd_status(&ctx),
@@ -2077,6 +2618,10 @@ fn main() -> ExitCode {
         "pr" => cmd_pr_issue(&ctx, "pr", &positional),
         "issue" => cmd_pr_issue(&ctx, "issue", &positional),
         "setting" | "settings" | "config" => cmd_setting(&ctx, &positional),
+        "scan" => cmd_scan(&ctx, &positional),
+        "hook" | "hooks" => cmd_hook(&ctx, &positional),
+        "doctor" => cmd_doctor(&ctx),
+        "update" => cmd_update(&ctx, &positional),
         other => {
             if ctx.opts.json {
                 ctx.fail_code(

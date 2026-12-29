@@ -157,8 +157,6 @@ fn boundary_relaxed(bytes: &[u8], at: usize) -> bool {
 
 /// Words that may appear in a placeholder value. A value made only of
 /// these words (your-api-token, test-key, example-password) is a
-/// placeholder; test-<real secret> is not, because the secret part is
-/// not one of these words.
 fn generic_placeholder_words(v: &str) -> bool {
     const WORDS: &[&str] = &[
         "your", "my", "the", "a", "an", "api", "key", "keys", "token", "tokens",
@@ -206,8 +204,6 @@ fn identifier_chain(v: &str, max_total: usize) -> bool {
         && v.split('.').all(|part| {
             // A config/env name segment is snake_case, UPPER_CASE or
             // camelCase. A segment mixing upper+lower+digits looks
-            // like a secret value, not a name: config.<secret> must
-            // not pass just because it is identifier-shaped.
             let has_upper = part.chars().any(|c| c.is_ascii_uppercase());
             let has_lower = part.chars().any(|c| c.is_ascii_lowercase());
             let has_digit = part.chars().any(|c| c.is_ascii_digit());
@@ -219,8 +215,6 @@ fn identifier_chain(v: &str, max_total: usize) -> bool {
                 && !part.chars().next().unwrap().is_ascii_digit()
                 // Secret-shaped segments are not names, even when
                 // they are single-case: config.deadbeef1234567890
-                // (lower+digits, long), config.AAAA... (long upper),
-                // config.<long lower run>, mixed-case long tokens.
                 && !(has_digit && part.len() >= 12)
                 && !(has_upper && !has_lower && part.len() >= 16)
                 && !(has_lower && !has_upper && !has_digit && part.len() >= 20)
@@ -240,8 +234,6 @@ fn env_name(v: &str) -> bool {
 
 /// Is this reference tail clearly a *name* (api_key, TOKEN,
 /// database.password), as opposed to a secret value parked behind
-/// config. ? Used for quoted literals, where "config.<value>" is
-/// a string the program will use as-is, not a code reference.
 fn ref_tail_is_name(tail: &str) -> bool {
     !tail.is_empty()
         && tail.len() <= 48
@@ -269,8 +261,6 @@ pub fn placeholder(value: &str) -> bool {
 
 /// Placeholder judgment for a quoted string literal. A quoted
 /// "config.<secret>" / "$<secret>" is not a code reference -- the
-/// literal itself is the value -- so reference exceptions only
-/// apply when the tail is clearly a name (config.api_key).
 pub fn placeholder_quoted(value: &str) -> bool {
     placeholder_inner(value, true)
 }
@@ -435,8 +425,6 @@ pub const TOKEN_PREFIXES: &[(&str, usize)] = &[
 fn has_prefixed_token(line: &str, prefix: &str, min_len: usize) -> bool {
     // Distinctive prefixes (ghp_, sk_live_, glpat-, ...) count even
     // when glued to a preceding word: xghp_... or myghp_... must not
-    // slip through. Short generic ones (sk-, AIza, r8_) keep a
-    // boundary check, relaxed by one glued character.
     let strong = prefix.len() >= 4 && prefix != "AIza" && prefix != "mfa.";
     let bytes = line.as_bytes();
     let mut start = 0;
@@ -615,10 +603,6 @@ fn has_dotted_token(line: &str) -> bool {
 
 /// Authorization: Bearer/Basic/Digest/... <credentials>, any case.
 /// ASCII lowercasing keeps byte offsets aligned with the original
-/// line (Unicode lowercasing can change byte length, e.g. U+0130,
-/// which used to shift the token offset and hide the header).
-/// Authorization schemes whose parameter blob carries credentials.
-/// Shared by detection and masking so they cannot drift apart.
 const AUTH_SCHEMES: [&str; 5] = ["digest", "negotiate", "token", "apikey", "api-key"];
 
 fn has_auth_header(line: &str) -> bool {
@@ -694,8 +678,6 @@ fn has_url_credentials(line: &str) -> bool {
             if let Some((user, pass)) = userinfo.split_once(':') {
                 // No example./localhost exemption: a real password
                 // on an example host is still a real password.
-                // Placeholder values (examplepass, your-password)
-                // are excluded by placeholder() itself.
                 if !user.is_empty() && pass.len() >= 4 && !placeholder_quoted(pass) {
                     return true;
                 }
@@ -922,9 +904,6 @@ fn value_is_secret_quoted(value: &str, key: &str, quoted: bool) -> bool {
 
 /// Span of an assignment value starting at byte `j` (after the
 /// separator and whitespace): (start, end, quoted). Handles
-/// string prefixes (f"...", rb'...', r#"..."#), triple quotes,
-/// plain quotes and bare tokens. Shared by the scanner and the
-/// masker so the two cannot drift apart.
 fn assignment_value_span(line: &str, mut j: usize) -> Option<(usize, usize, bool)> {
     let bytes = line.as_bytes();
     if j >= bytes.len() {
@@ -1003,10 +982,6 @@ fn assignment_value_span(line: &str, mut j: usize) -> Option<(usize, usize, bool
 
 /// Given the byte index just after a sensitive key (and optional
 /// ']' / whitespace), return where the value starts, or None when
-/// this is not an assignment. Handles type annotations
-/// (password: str = ...), Go/Java declarations
-/// (var password string = ...), and separators :=, =>, .=, =, :.
-/// Shared by the scanner and the masker.
 fn assignment_value_start(line: &str, mut j: usize) -> Option<usize> {
     let bytes = line.as_bytes();
     if j < bytes.len() && bytes[j] == b']' {
@@ -1198,9 +1173,6 @@ pub fn scan_line(line: &str) -> bool {
 
 /// Stateful line scanner for multi-line value forms that a single
 /// line cannot judge: YAML block scalars (password: | followed by
-/// indented lines) and triple-quoted assignments spanning lines.
-/// Feed lines in order; returns true when this line carries a
-/// secret (including as a block/triple-quoted value line).
 pub struct LineScanner {
     block_indent: Option<usize>,
     triple_quote: Option<&'static str>,
@@ -1286,9 +1258,6 @@ fn block_scalar_header(line: &str) -> Option<usize> {
 fn triple_quote_opener(line: &str) -> Option<&'static str> {
     // Reuse the assignment parser so type annotations
     // (password: str = triple-quote), Go/Java declarations and
-    // string prefixes are judged the same way as single-line
-    // assignments, instead of guessing the key from the text
-    // before the last '=' or ':'.
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1494,8 +1463,6 @@ pub fn scan_diff(diff: &str) -> Vec<Finding> {
         } else {
             // Context line (leading space, or empty). Feed it so
             // a block-scalar / triple-quote header already in the
-            // file still arms the scanner for added value lines,
-            // but never flag context itself.
             let content = line.strip_prefix(' ').unwrap_or(line);
             let _ = scanner.feed(content);
             line_no += 1;
@@ -1506,9 +1473,6 @@ pub fn scan_diff(diff: &str) -> Vec<Finding> {
 
 /// Decode UTF-16/32 content when it clearly is that encoding.
 /// Ok(Some(text)): decoded. Ok(None): not UTF-16/32, caller treats
-/// the bytes as UTF-8/binary. Err: it claimed to be UTF-16/32 (BOM
-/// or strong NUL pattern) but could not be decoded -- the caller
-/// must block rather than guess.
 pub fn decode_wide_text(bytes: &[u8]) -> Result<Option<String>, ()> {
     fn decode_utf16(units: &[u16]) -> Result<String, ()> {
         char::decode_utf16(units.iter().copied())
@@ -1896,8 +1860,6 @@ pub fn mask_secrets(s: &str) -> String {
                 {
                     // Plain quoted value must not run across lines
                     // (triple-quoted values legitimately do). The
-                    // opener itself is before vstart, so check the
-                    // text from the value start marker j.
                     if let Some(cut) = s[vstart..vend].find('\n') {
                         vend = vstart + cut;
                     }

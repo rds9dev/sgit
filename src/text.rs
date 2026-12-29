@@ -220,6 +220,27 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         ),
         "git_failed" => ("gitが失敗しました", "git failed"),
         "gh_failed" => ("ghが失敗しました", "gh failed"),
+        "scan_clean" => ("秘密情報は見つかりませんでした。", "No secrets found."),
+        "hook_installed" => ("フックを入れました", "Installed hooks"),
+        "hook_removed" => ("フックを外しました", "Removed hooks"),
+        "hook_foreign" => (
+            "sgitが入れたものではないフックがあるので触りません",
+            "A hook not installed by sgit exists; leaving it alone",
+        ),
+        "hook_none" => ("sgitのフックは入っていません。", "No sgit hooks installed."),
+        "hook_note" => (
+            "git commit / git push を直接使ってもチェックが走ります（--no-verify で回避できます）。",
+            "Plain `git commit` / `git push` are checked too (--no-verify bypasses this).",
+        ),
+        "doctor_ok" => ("問題ありません。", "All good."),
+        "doctor_problems" => ("直した方がいい点があります。", "Some things need attention."),
+        "update_current" => ("最新です", "Up to date"),
+        "update_done" => ("アップデートしました", "Updated"),
+        "update_failed" => ("アップデートに失敗しました", "Update failed"),
+        "update_available" => ("新しいバージョンがあります", "A new version is available"),
+        "setting_auto_update" => ("自動アップデート", "Auto update"),
+        "on" => ("オン", "on"),
+        "off" => ("オフ", "off"),
         _ => ("", ""),
     };
     match lang {

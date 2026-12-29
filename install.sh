@@ -2,7 +2,7 @@
 set -eu
 umask 022
 
-repo="rds9dev/safe-git-push"
+repo="rds9dev/sgit"
 asset="sgit-x86_64-unknown-linux-musl.tar.gz"
 version="${1:-${SGIT_VERSION:-latest}}"
 bin_dir="${SGIT_INSTALL_DIR:-${HOME:-}/.local/bin}"
@@ -149,7 +149,7 @@ fi
 members="$(tar -tzf "$tmp/$asset")"
 printf '%s\n' "$members" | while IFS= read -r member; do
   case "$member" in
-    sgit|./sgit|README.md|./README.md|LICENSE|./LICENSE|.|./) ;;
+    sgit|./sgit|README.md|./README.md|README_JP.md|./README_JP.md|LICENSE|./LICENSE|.|./) ;;
     *)
       echo "想定外のファイルが入っています: $member" >&2
       exit 1

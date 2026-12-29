@@ -2,6 +2,17 @@
 
 監査で見つかった問題への対応状況。悪用手順は書かない。
 
+## 未リリース（v0.3.0開発分）
+
+タグ／リリースはまだ打っていない。
+
+- `sgit scan`（--staged/--worktree/--history/<rev-range>）: チェックだけを単体実行できる。範囲指定は検証してから rev-list に渡し、オプション注入はできない。見つかれば exit 3。
+- `sgit hook install/uninstall`: pre-commit（ステージ済み）と pre-push（送る範囲ちょうど）を入れる。sgit以外が入れたフックは上書き・削除しない。symlinkのフックも触らない。hooksPathがディレクトリでない場合は止める。--no-verify で回避可能な点はREADMEに明記。
+- `sgit doctor`: git/gh/リポジトリ/origin（push先全部・マスク済み）/followTags/フック/設定を診断。ネットワークには出ない（gh auth status のローカル確認のみ）。
+- `sgit update`: GitHub Releases から取得し、SHA256SUMS と照合してから置換する。照合できない・一致しない場合は入れない。tarの中身は想定ファイルのみ許可（install.sh と同じ）。最新版判定は releases/latest のリダイレクト（APIレート制限回避）。
+- 自動アップデート: `auto_update = true`（既定オフ）のときだけ、1日1回まで裏で `sgit update` を実行する。前景コマンドはネットワークを待たない。
+- リポジトリ名を safe-git-push から sgit へ追随（Cargo.toml / install.sh / README）。READMEは英語を正とし、日本語版 README_JP.md と相互リンク。
+
 ## 未リリース（0.2.0後の追加レビュー対応）
 
 タグ／リリースはまだ打っていない。以下はmainに入った分。
