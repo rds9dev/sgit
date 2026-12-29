@@ -22,6 +22,12 @@
 - リリース: タグコミットが `origin/main` の祖先でなければリリースを止める（fetch-depth: 0＋merge-base検証）。
 - ついでに、コミット前のリポジトリ（unborn branch）で origin があると `go` / `status` が落ちる問題を修正。
 
+### 第3回レビューの再確認で見つかった残り
+
+- AuthorizationのToken/ApiKey/api-keyスキーム: 検出はしていたがマスク対象外だった。スキーム一覧を `AUTH_SCHEMES` 定数に共通化し、検出＝マスクを保証（テスト追加）。
+- 型注釈付き三重クォート複数行（`password: str = """` 等）がすり抜けていた。三重クォート開始判定を代入パーサ（`assignment_value_start`）再利用に変更し、型注釈・Go/Java宣言・文字列プレフィックスでも状態が入るようにした。
+- diffスキャン: hunk境界（`@@`）でブロック/三重クォート状態をリセットし、前hunkの状態が次hunkに持ち越されないようにした。
+
 ### 第3回の判断事項
 
 - `GIT_CONFIG_GLOBAL` / `GIT_CONFIG_SYSTEM` は除去しない。理由: 利用者が意図して置いた設定場所で、identity（user.name/email）がそこにある場合にコミットが壊れる。環境変数を制御できる攻撃者は `HOME` を差し替えて偽の `.gitconfig` を読ませることもできるため、GLOBAL/SYSTEMだけ除去しても防御にならない。`-c` 相当の注入経路である `GIT_CONFIG_PARAMETERS` / `GIT_CONFIG_COUNT` 系は除去する。

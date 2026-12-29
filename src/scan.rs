@@ -617,6 +617,10 @@ fn has_dotted_token(line: &str) -> bool {
 /// ASCII lowercasing keeps byte offsets aligned with the original
 /// line (Unicode lowercasing can change byte length, e.g. U+0130,
 /// which used to shift the token offset and hide the header).
+/// Authorization schemes whose parameter blob carries credentials.
+/// Shared by detection and masking so they cannot drift apart.
+const AUTH_SCHEMES: [&str; 5] = ["digest", "negotiate", "token", "apikey", "api-key"];
+
 fn has_auth_header(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     for (word, min) in [("bearer", 16usize), ("basic", 8usize)] {
@@ -655,7 +659,7 @@ fn has_auth_header(line: &str) -> bool {
                 .take_while(|b| b.is_ascii_alphabetic() || *b == b'-')
                 .count();
             let scheme = rest[..scheme_len].to_ascii_lowercase();
-            if matches!(scheme.as_str(), "digest" | "negotiate" | "token" | "apikey" | "api-key") {
+            if AUTH_SCHEMES.contains(&scheme.as_str()) {
                 let value = rest[scheme_len..].trim();
                 let value = value.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
                 if value.len() >= 16 && !placeholder(value) {
@@ -1280,22 +1284,64 @@ fn block_scalar_header(line: &str) -> Option<usize> {
 /// Sensitive assignment opening a triple quote that does not close
 /// on the same line: password = """ ...
 fn triple_quote_opener(line: &str) -> Option<&'static str> {
-    for quote in ["\"\"\"", "'''"] {
-        if let Some(at) = line.find(quote) {
-            if line[at + 3..].contains(quote) {
-                continue;
+    // Reuse the assignment parser so type annotations
+    // (password: str = triple-quote), Go/Java declarations and
+    // string prefixes are judged the same way as single-line
+    // assignments, instead of guessing the key from the text
+    // before the last '=' or ':'.
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        let quoted_key = c == '"' || c == '\'';
+        if !(c.is_ascii_alphabetic() || c == '_' || quoted_key) {
+            i += 1;
+            continue;
+        }
+        let (key, after_key) = if quoted_key {
+            let q = bytes[i];
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != q {
+                j += 1;
             }
-            let before = &line[..at];
-            // Key before '=' or ':' must be sensitive.
-            let key_part = before.rsplit(['=', ':']).nth(1).unwrap_or(before);
-            let key = key_part
-                .trim()
-                .trim_end_matches(['f', 'F', 'b', 'B', 'r', 'R'])
-                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-                .filter(|part| !part.is_empty())
-                .last()
-                .unwrap_or("");
-            if sensitive_key(key) || key.eq_ignore_ascii_case("key") {
+            if j >= bytes.len() {
+                break;
+            }
+            (&line[i + 1..j], j + 1)
+        } else {
+            let mut j = i;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-' | b'.'))
+            {
+                j += 1;
+            }
+            (&line[i..j], j)
+        };
+        i = after_key;
+        if quoted_key
+            && !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+        {
+            continue;
+        }
+        if !sensitive_key(key) && !key.eq_ignore_ascii_case("key") {
+            continue;
+        }
+        let Some(mut j) = assignment_value_start(line, after_key) else {
+            continue;
+        };
+        // Skip string prefixes (f, rb, ... before the quote).
+        let mut prefix_len = 0;
+        while j < bytes.len()
+            && prefix_len < 2
+            && matches!(bytes[j], b'f' | b'F' | b'b' | b'B' | b'r' | b'R' | b'u' | b'U' | b'$')
+        {
+            j += 1;
+            prefix_len += 1;
+        }
+        for quote in ["\"\"\"", "'''"] {
+            if line[j..].starts_with(quote) && !line[j + 3..].contains(quote) {
                 return Some(quote);
             }
         }
@@ -1418,12 +1464,16 @@ pub fn scan_diff(diff: &str) -> Vec<Finding> {
                     line_no = num.parse().unwrap_or(0);
                 }
                 in_hunk = true;
+                scanner.reset();
                 continue;
             }
             continue;
         }
         // Inside a hunk.
         if line.starts_with("@@") {
+            // New hunk: block/triple-quote state from a previous
+            // hunk must not carry over.
+            scanner.reset();
             if let Some(plus) = line.split(" +").nth(1) {
                 let num: String = plus.chars().take_while(|c| c.is_ascii_digit()).collect();
                 line_no = num.parse().unwrap_or(0);
@@ -1662,7 +1712,7 @@ pub fn mask_secrets(s: &str) -> String {
 
     // Authorization with Digest/Negotiate/Token schemes: mask the
     // whole parameter blob to end of line.
-    for word in ["digest", "negotiate"] {
+    for word in AUTH_SCHEMES {
         let mut start = 0;
         while let Some(pos) = lower[start..].find(word) {
             let at = start + pos;
@@ -2412,5 +2462,30 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].file, "src/main.rs");
         assert_eq!(findings[0].line, Some(4));
+    }
+
+    #[test]
+    fn auth_schemes_masked_and_annotated_triple_quote() {
+        // Every scheme the scanner flags must also be masked.
+        let secret = "aB3dE6gH9jK2mN5pQ7rS9tUv";
+        for scheme in ["Digest", "Negotiate", "Token", "ApiKey", "api-key"] {
+            let line = format!("Authorization: {scheme} {secret}");
+            assert!(scan_line(&line), "scan {scheme}");
+            assert!(!mask_secrets(&line).contains(secret), "mask {scheme}");
+        }
+        // Type-annotated / declared triple-quoted multi-line values.
+        for text in [
+            "password: str = \"\"\"\nhunter2hunter2\n\"\"\"\n",
+            "let password: String = \"\"\"\nhunter2hunter2\n\"\"\";\n",
+            "var password string = \"\"\"\nhunter2hunter2\n\"\"\"\n",
+            "password = f\"\"\"\nhunter2hunter2\n\"\"\"\n",
+        ] {
+            assert_eq!(scan_text(text, "t").len(), 1, "{text}");
+            assert!(!mask_secrets(text).contains("hunter2hunter2"), "{text}");
+        }
+        // Hunk boundary resets block/triple-quote state: an
+        // unclosed opener in hunk 1 must not flag hunk 2 lines.
+        let diff = "+++ b/a.py\n@@ -0,0 +1,1 @@\n+password = \"\"\"\n@@ -10,0 +20,1 @@\n+ordinary_value_here\n";
+        assert!(scan_diff(diff).is_empty(), "{:?}", scan_diff(diff));
     }
 }
