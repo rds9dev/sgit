@@ -21,7 +21,7 @@ curl -fsSL -o install.sh https://raw.githubusercontent.com/rds9dev/sgit/main/ins
 sh install.sh
 ```
 
-バージョンを指定するなら `sh install.sh v1.1.0`。インストール先を変えるなら `SGIT_INSTALL_DIR=/path/to/bin`（絶対パスのみ）。
+バージョンを指定するなら `sh install.sh v1.1.1`。インストール先を変えるなら `SGIT_INSTALL_DIR=/path/to/bin`（絶対パスのみ）。
 
 Debian/Ubuntu（x86_64/aarch64）なら、[Releases](https://github.com/rds9dev/sgit/releases) から `.deb`（`sgit_<バージョン>_amd64.deb` または `sgit_<バージョン>_arm64.deb`）をダウンロードして:
 
@@ -37,7 +37,7 @@ Windows（PowerShell。入れたあとは cmd でも使えます）:
 irm https://raw.githubusercontent.com/rds9dev/sgit/main/install.ps1 | iex
 ```
 
-`%LOCALAPPDATA%\Programs\sgit` に入れて、ユーザーのPATHに追加します。バージョン固定は先に `$env:SGIT_VERSION = "v1.1.0"`。
+`%LOCALAPPDATA%\Programs\sgit` に入れて、ユーザーのPATHに追加します。バージョン固定は先に `$env:SGIT_VERSION = "v1.1.1"`。
 
 初回実行時に、短いセットアップ対話（言語・色・自動アップデート）が英語から始まります。`sgit setup` でいつでもやり直せます。スクリプト/AIエージェントには出ません（`--json`/`--yes`/非ターミナルでは省略、`SGIT_NO_SETUP=1` で無効化）。
 

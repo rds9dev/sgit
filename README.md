@@ -21,7 +21,7 @@ curl -fsSL -o install.sh https://raw.githubusercontent.com/rds9dev/sgit/main/ins
 sh install.sh
 ```
 
-Pin a version with `sh install.sh v1.1.0`. Change the destination with `SGIT_INSTALL_DIR=/path/to/bin` (absolute paths only).
+Pin a version with `sh install.sh v1.1.1`. Change the destination with `SGIT_INSTALL_DIR=/path/to/bin` (absolute paths only).
 
 Debian/Ubuntu (x86_64/aarch64): download the `.deb` from the [Releases](https://github.com/rds9dev/sgit/releases) page (`sgit_<version>_amd64.deb` or `sgit_<version>_arm64.deb`), then:
 
@@ -37,7 +37,7 @@ Windows (PowerShell; works from cmd too once installed):
 irm https://raw.githubusercontent.com/rds9dev/sgit/main/install.ps1 | iex
 ```
 
-That installs to `%LOCALAPPDATA%\Programs\sgit` and adds it to your user PATH. Pin with `$env:SGIT_VERSION = "v1.1.0"` first.
+That installs to `%LOCALAPPDATA%\Programs\sgit` and adds it to your user PATH. Pin with `$env:SGIT_VERSION = "v1.1.1"` first.
 
 On first use, sgit runs a short setup dialog (language, color, auto update), starting in English. Run it again any time with `sgit setup`; scripts/agents never see it (`--json`/`--yes`/non-terminal shells skip it, `SGIT_NO_SETUP=1` opts out).
 
