@@ -23,6 +23,14 @@ sh install.sh
 
 バージョンを指定するなら `sh install.sh v1.0.0`。インストール先を変えるなら `SGIT_INSTALL_DIR=/path/to/bin`（絶対パスのみ）。
 
+Debian/Ubuntu（x86_64/aarch64）なら、[Releases](https://github.com/rds9dev/sgit/releases) から `.deb`（`sgit_<バージョン>_amd64.deb` または `sgit_<バージョン>_arm64.deb`）をダウンロードして:
+
+```bash
+sudo apt install ./sgit_*_amd64.deb
+```
+
+`/usr/bin/sgit` に入ります。aptでは自動更新されないので、更新したいときは新しい `.deb` を入れてください。
+
 Windows（PowerShell。入れたあとは cmd でも使えます）:
 
 ```powershell

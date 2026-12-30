@@ -23,6 +23,14 @@ sh install.sh
 
 Pin a version with `sh install.sh v1.0.0`. Change the destination with `SGIT_INSTALL_DIR=/path/to/bin` (absolute paths only).
 
+Debian/Ubuntu (x86_64/aarch64): download the `.deb` from the [Releases](https://github.com/rds9dev/sgit/releases) page (`sgit_<version>_amd64.deb` or `sgit_<version>_arm64.deb`), then:
+
+```bash
+sudo apt install ./sgit_*_amd64.deb
+```
+
+That installs to `/usr/bin/sgit`. apt won't update it automatically, so grab a newer `.deb` when you want to upgrade.
+
 Windows (PowerShell; works from cmd too once installed):
 
 ```powershell

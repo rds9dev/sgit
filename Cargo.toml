@@ -6,6 +6,19 @@ description = "A friendly git CLI that blocks secret leaks before you push"
 license = "MIT"
 repository = "https://github.com/rds9dev/sgit"
 
+[package.metadata.deb]
+maintainer = "rds9"
+copyright = "2026-2027, rds9"
+license-file = ["LICENSE", "0"]
+section = "vcs"
+priority = "optional"
+depends = ""
+extended-description = """
+A friendly git CLI that blocks secret leaks before you push.
+Scans staged changes, the working tree, and history for secrets,
+and wraps everyday git operations in short, clear commands.
+"""
+
 [profile.release]
 opt-level = 3
 strip = true
