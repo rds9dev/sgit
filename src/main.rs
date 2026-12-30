@@ -74,6 +74,22 @@ impl Ctx {
         }
         ExitCode::from(code)
     }
+    /// fail_code with extra JSON fields (e.g. command suggestions).
+    /// The plain-text output is the same as fail_code.
+    fn fail_code_extra(&self, code: u8, error_code: &str, msg: &str, extra_json: &str) -> ExitCode {
+        if self.opts.json {
+            println!(
+                "{{\"ok\":false,\"command\":{},\"blocked\":false,\"error\":{},\"error_code\":{},\"exit_code\":{},{extra_json}}}",
+                out::json_str(&self.command),
+                out::json_str(&out::clean(msg)),
+                out::json_str(error_code),
+                code
+            );
+        } else {
+            eprintln!("{} {}", out::red(self.color, "error:"), out::clean(msg));
+        }
+        ExitCode::from(code)
+    }
     fn usage(&self, msg: &str) -> ExitCode {
         self.fail_code(2, "usage", &format!("{}: {msg}", self.t("usage_error")))
     }
@@ -496,6 +512,59 @@ fn validate(ctx: &Ctx, positional: &[String]) -> Result<(), ExitCode> {
         )));
     }
     Ok(())
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev2: Vec<usize> = vec![0; b.len() + 1];
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            // Adjacent transposition ("statsu" -> "status") counts as one edit.
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                cur[j] = cur[j].min(prev2[j - 2] + 1);
+            }
+        }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Close command names for a typo, nearest first, at most three.
+fn suggest_commands(input: &str) -> Vec<&'static str> {
+    let input = input.to_lowercase();
+    let limit = if input.chars().count() <= 2 { 1 } else { 2 };
+    let mut scored: Vec<(usize, &'static str)> = extra::COMMANDS
+        .iter()
+        .map(|cmd| (edit_distance(&input, cmd), *cmd))
+        .filter(|(d, _)| *d <= limit)
+        .collect();
+    scored.sort();
+    scored.truncate(3);
+    scored.into_iter().map(|(_, cmd)| cmd).collect()
+}
+
+/// Short unknown-command error: the error, any suggestions, and a
+/// pointer to `sgit help`. The full help text is only for
+/// `sgit` / `sgit help` / `--help`.
+fn unknown_command_message(lang: Lang, input: &str) -> String {
+    let mut msg = format!("{}: {input}", text::tr(lang, "unknown_command"));
+    let suggestions = suggest_commands(input);
+    if !suggestions.is_empty() {
+        msg.push_str(&format!(
+            "\n  {}: {}",
+            text::tr(lang, "did_you_mean"),
+            suggestions.join(", ")
+        ));
+    }
+    msg.push_str(&format!("\n{}", text::tr(lang, "see_help")));
+    msg
 }
 
 fn help(lang: Lang) -> String {
@@ -3406,19 +3475,18 @@ fn main() -> ExitCode {
         "completion" | "completions" => cmd_completion(&ctx, &positional),
         "stash" => cmd_stash(&ctx, &positional),
         other => {
-            if ctx.opts.json {
-                ctx.fail_code(
-                    2,
-                    "unknown_command",
-                    &format!("{}: {other}", ctx.t("unknown_command")),
-                )
-            } else {
-                ctx.fail_code(
-                    2,
-                    "unknown_command",
-                    &format!("{}: {other}\n{}", ctx.t("unknown_command"), help(lang)),
-                )
-            }
+            let suggestions = suggest_commands(other);
+            let suggestions_json = suggestions
+                .iter()
+                .map(|s| out::json_str(s))
+                .collect::<Vec<_>>()
+                .join(",");
+            ctx.fail_code_extra(
+                2,
+                "unknown_command",
+                &unknown_command_message(lang, other),
+                &format!("\"suggestions\":[{suggestions_json}]"),
+            )
         }
     }
 }
@@ -3539,6 +3607,32 @@ mod tests {
             ));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_command_suggests_close_names() {
+        assert_eq!(suggest_commands("gp"), ["go"]);
+        assert_eq!(suggest_commands("statsu").first(), Some(&"status"));
+        assert_eq!(suggest_commands("comit"), ["commit"]);
+        assert!(suggest_commands("xyzqq").is_empty());
+        assert!(suggest_commands("pul").len() <= 3);
+    }
+
+    #[test]
+    fn unknown_command_message_is_short() {
+        let msg = unknown_command_message(Lang::Ja, "gp");
+        assert_eq!(
+            msg,
+            "知らないコマンドです: gp\n  もしかして: go\n詳しくは: sgit help"
+        );
+        // No full help text in the error.
+        assert!(!msg.contains("使い方:"));
+        assert!(msg.lines().count() <= 3);
+        let msg = unknown_command_message(Lang::En, "xyzqq");
+        assert_eq!(msg, "Unknown command: xyzqq\nSee: sgit help");
+        // Full help still exists for `sgit` / `sgit help` / `--help`.
+        assert!(help(Lang::Ja).contains("使い方:"));
+        assert!(help(Lang::En).lines().count() > 20);
     }
 
     #[test]

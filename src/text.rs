@@ -156,6 +156,8 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "A title is required. Add --title \"title\".",
         ),
         "unknown_command" => ("知らないコマンドです", "Unknown command"),
+        "did_you_mean" => ("もしかして", "Did you mean"),
+        "see_help" => ("詳しくは: sgit help", "See: sgit help"),
         "unknown_flag" => ("知らないオプションです", "Unknown option"),
         "secret_hint_tracked" => (
             "追跡済みの機密ファイルです。リポジトリから消して履歴も書き換えるか、本当に安全なら --allow-secrets を付けてください。すでにpush済みなら、その秘密は失効・ローテーションしてください。",
